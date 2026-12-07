@@ -63,7 +63,7 @@ While logged into your macOS desktop, run this from the checkout as your normal
 user (without `sudo`):
 
 ```zsh
-cd /Users/greg/Library/CloudStorage/SynologyDrive-home/Codex/UnlockShortcut
+cd /Users/greg/claude/unlock-shortcut
 git pull
 ./scripts/deploy.sh
 ```
