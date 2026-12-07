@@ -158,6 +158,7 @@ def test_built_source_archive_contains_complete_project_materials(artifacts: Pat
             "CONTRIBUTING.md",
             "README.md",
             "VERSIONING.md",
+            "TIME_MACHINE.md",
             "AGENTS.md",
             "pyproject.toml",
             "MANIFEST.in",
