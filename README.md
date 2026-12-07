@@ -51,6 +51,12 @@ The default configuration runs:
 UnlockShortcut saves progress after each successful Shortcut. If a later one
 fails, the next unlock resumes there without repeating earlier successes.
 
+## Optional Time Machine scheduling
+
+UnlockShortcut can also start Time Machine backups only while the screen is
+unlocked, which avoids network backups being cut off when the Mac sleeps.
+It is off by default; see [TIME_MACHINE.md](TIME_MACHINE.md) to turn it on.
+
 ## Deploy or update
 
 While logged into your macOS desktop, run this from the checkout as your normal

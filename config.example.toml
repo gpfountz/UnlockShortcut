@@ -8,3 +8,14 @@ shortcut_names = ["WANUsage"]
 
 # This macOS notification is not a public API. Keep it configurable for beta releases.
 unlock_notification = "com.apple.screenIsUnlocked"
+
+# Optional: start Time Machine backups only while the screen is unlocked.
+# 0 leaves backups to macOS. See TIME_MACHINE.md before enabling, including
+# turning off the macOS schedule with `sudo tmutil disable`.
+backup_interval_minutes = 0
+
+# Stop a running Time Machine backup when the screen locks or the lid closes.
+stop_backup_on_lock = true
+
+# This macOS notification is not a public API either.
+lock_notification = "com.apple.screenIsLocked"

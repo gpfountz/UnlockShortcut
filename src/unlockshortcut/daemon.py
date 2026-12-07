@@ -21,8 +21,11 @@ from Foundation import (
     NSDistributedNotificationCenter,
     NSNotificationSuspensionBehaviorDeliverImmediately,
     NSObject,
+    NSTimer,
 )
 from PyObjCTools import AppHelper
+
+from .backup import BackupScheduler
 
 CONFIG_DIRECTORY: Final[Path] = Path.home() / ".config" / "UnlockShortcut"
 CONFIG_PATH: Final[Path] = CONFIG_DIRECTORY / "config.toml"
@@ -30,14 +33,22 @@ STATE_PATH: Final[Path] = CONFIG_DIRECTORY / "state.json"
 LOG_PATH: Final[Path] = CONFIG_DIRECTORY / "unlockshortcut.log"
 SHORTCUTS_EXECUTABLE: Final[str] = "/usr/bin/shortcuts"
 DEFAULT_UNLOCK_NOTIFICATION: Final[str] = "com.apple.screenIsUnlocked"
+DEFAULT_LOCK_NOTIFICATION: Final[str] = "com.apple.screenIsLocked"
+BACKUP_CHECK_SECONDS: Final[float] = 300.0
 
 
 @dataclass(frozen=True)
 class Configuration:
-    """Configuration read from config.toml."""
+    """Configuration read from config.toml.
+
+    A ``backup_interval_minutes`` of zero leaves Time Machine scheduling to macOS.
+    """
 
     shortcut_names: tuple[str, ...]
     unlock_notification: str
+    lock_notification: str = DEFAULT_LOCK_NOTIFICATION
+    backup_interval_minutes: int = 0
+    stop_backup_on_lock: bool = True
 
 
 def _required_text(values: dict[str, object], key: str) -> str:
@@ -51,6 +62,22 @@ def _optional_text(values: dict[str, object], key: str, default: str) -> str:
     value: object = values.get(key, default)
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{key} must be a non-empty string")
+    return value
+
+
+def _optional_minutes(values: dict[str, object], key: str) -> int:
+    """Return a non-negative whole number of minutes, defaulting to zero."""
+    value: object = values.get(key, 0)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{key} must be a non-negative whole number of minutes")
+    return value
+
+
+def _optional_flag(values: dict[str, object], key: str, default: bool) -> bool:
+    """Return a boolean setting, rejecting other value types."""
+    value: object = values.get(key, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"{key} must be true or false")
     return value
 
 
@@ -78,6 +105,9 @@ def load_configuration(path: Path = CONFIG_PATH) -> Configuration:
         unlock_notification=_optional_text(
             values, "unlock_notification", DEFAULT_UNLOCK_NOTIFICATION
         ),
+        lock_notification=_optional_text(values, "lock_notification", DEFAULT_LOCK_NOTIFICATION),
+        backup_interval_minutes=_optional_minutes(values, "backup_interval_minutes"),
+        stop_backup_on_lock=_optional_flag(values, "stop_backup_on_lock", True),
     )
 
 
@@ -185,29 +215,70 @@ def configure_logging() -> None:
 
 
 class UnlockObserver(NSObject):  # type: ignore[misc]
-    """Bridge macOS notifications to the typed application runner."""
+    """Bridge macOS notifications and timers to the typed application runners."""
 
-    def initWithRunner_(self, event_runner: DailyRunner) -> UnlockObserver:
+    def initWithRunner_scheduler_(
+        self, event_runner: DailyRunner, backup_scheduler: BackupScheduler | None
+    ) -> UnlockObserver:
+        """Initialize with the daily runner and the optional backup scheduler."""
         objc.super(UnlockObserver, self).init()
         self._event_runner: DailyRunner = event_runner
+        self._backup_scheduler: BackupScheduler | None = backup_scheduler
         return self
 
     def screenUnlocked_(self, _notification: object) -> None:
+        """Start any due backup, then run the daily Shortcuts."""
+        if self._backup_scheduler is not None:
+            self._backup_scheduler.handle_unlock()
         self._event_runner.handle_unlock()
 
+    def screenLocked_(self, _notification: object) -> None:
+        """Tell the backup scheduler that the screen locked."""
+        if self._backup_scheduler is not None:
+            self._backup_scheduler.handle_lock()
 
-def run_event_loop(runner: DailyRunner, notification_name: str) -> None:
-    """Subscribe to the macOS distributed unlock notification indefinitely."""
+    def backupTimerFired_(self, _timer: object) -> None:
+        """Start a backup on the periodic check if one is due."""
+        if self._backup_scheduler is not None:
+            self._backup_scheduler.start_backup_if_due()
+
+
+def _backup_scheduler(configuration: Configuration) -> BackupScheduler | None:
+    """Create the Time Machine scheduler when the configuration enables it."""
+    if configuration.backup_interval_minutes == 0:
+        return None
+    return BackupScheduler(configuration.backup_interval_minutes, configuration.stop_backup_on_lock)
+
+
+def run_event_loop(runner: DailyRunner, configuration: Configuration) -> None:
+    """Subscribe to lock and unlock notifications and run the event loop indefinitely."""
     center = NSDistributedNotificationCenter.defaultCenter()
-    observer: UnlockObserver = UnlockObserver.alloc().initWithRunner_(runner)
+    scheduler: BackupScheduler | None = _backup_scheduler(configuration)
+    observer: UnlockObserver = UnlockObserver.alloc().initWithRunner_scheduler_(runner, scheduler)
     center.addObserver_selector_name_object_suspensionBehavior_(
         observer,
         "screenUnlocked:",
-        notification_name,
+        configuration.unlock_notification,
         None,
         NSNotificationSuspensionBehaviorDeliverImmediately,
     )
-    logging.info("Listening for %s", notification_name)
+    logging.info("Listening for %s", configuration.unlock_notification)
+    if scheduler is not None:
+        center.addObserver_selector_name_object_suspensionBehavior_(
+            observer,
+            "screenLocked:",
+            configuration.lock_notification,
+            None,
+            NSNotificationSuspensionBehaviorDeliverImmediately,
+        )
+        NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+            BACKUP_CHECK_SECONDS, observer, "backupTimerFired:", None, True
+        )
+        logging.info(
+            "Time Machine backups every %s minutes while unlocked; listening for %s",
+            configuration.backup_interval_minutes,
+            configuration.lock_notification,
+        )
     AppHelper.runConsoleEventLoop()
 
 
@@ -220,7 +291,7 @@ def main() -> int:
         logging.error("Cannot load %s: %s", CONFIG_PATH, error)
         return 2
     try:
-        run_event_loop(DailyRunner(configuration), configuration.unlock_notification)
+        run_event_loop(DailyRunner(configuration), configuration)
     except KeyboardInterrupt:
         logging.info("Stopped")
     except Exception:
