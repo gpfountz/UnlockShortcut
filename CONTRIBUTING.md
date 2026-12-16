@@ -18,8 +18,8 @@ to the world. The [full license](LICENSE) controls these obligations, including
 the treatment of applicable interactive legal notices.
 
 Use typed Python and focused, documented functions. Follow [AGENTS.md](AGENTS.md)
-and run the daemon, legal-resource, and versioning tests. Version changes belong
-to commit-time batches; licensing edits do not require a manually allocated major.
+and run the daemon, legal-resource, and versioning tests. Each branch and pull
+request takes one version increment; licensing edits do not require a manually allocated major.
 See [VERSIONING.md](VERSIONING.md) for the versioning workflow.
 
 Before distributing an artifact, identify its exact source revision and retain

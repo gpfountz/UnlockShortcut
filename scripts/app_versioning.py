@@ -1,492 +1,488 @@
 # SPDX-FileCopyrightText: 2026 Greg Pfountz
 # SPDX-License-Identifier: GPL-3.0-only
 # See LICENSE for license terms and the warranty disclaimer.
-"""Prepare commit-time application versions without closing batches on push attempts."""
+
+"""Apply branch-per-change application versioning at commit time.
+
+Every change is made on its own branch and merged through a pull request. The first
+commit on a branch raises the version one patch above the published primary branch;
+later commits on the same branch keep that version. A branch classified as ``minor``
+receives one minor increment instead. Major changes need an explicit one-commit
+override. Commits on the primary branch and pushes to it are refused locally.
+
+Only the standard library is used. Hooks never commit, push, or fetch.
+"""
 
 from __future__ import annotations
 
 import argparse
-import os
 import re
 import shlex
 import subprocess
 import sys
 import tempfile
-import tomllib
-import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-SOURCE: str = "src/unlockshortcut/_version.py"
-MANAGED: str = "# Managed by UnlockShortcut app versioning."
+# --- Project settings ------------------------------------------------------------------
+PROJECT: str = "UnlockShortcut"
+VERSION_FILE: str = "src/unlockshortcut/_version.py"
+SCRIPT: str = "scripts/app_versioning.py"
 ASSIGNMENT: re.Pattern[str] = re.compile(
-    r"""(?m)^__version__(?:[ \t]*:[ \t]*str)?[ \t]*=[ \t]*"""
-    r"""(?P<quote>["'])(?P<version>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))"""
-    r"""(?P=quote)[ \t]*(?:\#[^\n]*)?$"""
+    r'(?m)^__version__(?:[ \t]*:[ \t]*str)?[ \t]*=[ \t]*(?P<quote>["\'])'
+    r'(?P<version>[^"\'\r\n]+)(?P=quote)(?=[ \t]*(?:#[^\r\n]*)?$)'
 )
-FEATURE: re.Pattern[str] = re.compile(r"(?m)^Versioning-Feature: ([0-9a-f]{32})$")
+DEFAULT_PRIMARY: str = "main"
+MERGE_DRIVER: str = "app-version"
+LEGACY_MARKERS: tuple[str, ...] = ("# Managed by UnlockShortcut app versioning.",)
+# ---------------------------------------------------------------------------------------
+
+HOOK_MARKER: str = f"# {PROJECT} branch versioning v2"
+CONFIG: str = "appVersioning"
+HOOKS: dict[str, str] = {
+    "pre-commit": "prepare",
+    "pre-merge-commit": "prepare --merge",
+    "post-commit": "sync",
+    "pre-push": 'guard-push "$@"',
+}
+LEGACY_HOOKS: tuple[str, ...] = (
+    "commit-msg",
+    "prepare-commit-msg",
+    "post-merge",
+    "post-rewrite",
+    "post-checkout",
+)
+KINDS: dict[str, str] = {"patch": "patch", "fix": "patch", "minor": "minor", "feature": "minor"}
+ZERO: str = "0" * 40
 
 
 class VersioningError(RuntimeError):
-    """An unsafe or ambiguous versioning operation that needs user intervention."""
+    """A versioning step that needs the user's attention before Git continues."""
 
 
 @dataclass(frozen=True, order=True)
 class Version:
-    """A strictly parsed application semantic version without build identifiers."""
+    """A canonical ``major.minor.patch`` application version."""
 
     major: int
     minor: int
     patch: int
 
-    def __str__(self) -> str:
-        """Return the package-compatible version string."""
-        return f"{self.major}.{self.minor}.{self.patch}"
+    @classmethod
+    def parse(cls, text: str) -> Version:
+        """Parse a canonical numeric version, rejecting prerelease or padded forms."""
+        number: str = r"(?:0|[1-9][0-9]*)"
+        if not re.fullmatch(rf"{number}\.{number}\.{number}", text):
+            raise VersioningError(f"Invalid application version: {text!r}")
+        major, minor, patch = (int(part) for part in text.split("."))
+        return cls(major, minor, patch)
 
-    def advance(self, feature: bool = False) -> Version:
-        """Allocate one minor for a feature, or one patch for a fix batch."""
-        if feature:
-            return Version(self.major, self.minor + 1, 0)
+    def next_patch(self) -> Version:
+        """Return the following patch release."""
         return Version(self.major, self.minor, self.patch + 1)
 
+    def next_minor(self) -> Version:
+        """Return the following minor release with patch reset to zero."""
+        return Version(self.major, self.minor + 1, 0)
 
-def git(*arguments: str, data: str | None = None, check: bool = True, raw: bool = False) -> str:
-    """Run Git against the caller's repository and active index."""
+    def __str__(self) -> str:
+        """Render the version as consumers expect it."""
+        return f"{self.major}.{self.minor}.{self.patch}"
+
+
+def git(*arguments: str, check: bool = True, data: str | None = None) -> str:
+    """Run Git in the current repository, honoring the caller's index environment."""
     result: subprocess.CompletedProcess[str] = subprocess.run(
-        ["git", *arguments], input=data, capture_output=True, text=True, check=False
+        ["git", *arguments], capture_output=True, text=True, input=data, check=False
     )
     if check and result.returncode:
-        raise VersioningError(result.stderr.strip() or f"git {arguments[0]} failed")
-    return result.stdout if raw else result.stdout.rstrip("\n")
+        message: str = result.stderr.strip() or f"git {' '.join(arguments)} failed"
+        raise VersioningError(message)
+    return result.stdout if result.returncode == 0 else ""
 
 
 def succeeds(*arguments: str) -> bool:
-    """Return whether a read-only Git predicate succeeds."""
-    result: subprocess.CompletedProcess[bytes] = subprocess.run(
-        ["git", *arguments], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
-    )
-    return result.returncode == 0
+    """Report whether a quiet Git query succeeds."""
+    return subprocess.run(["git", *arguments], capture_output=True, check=False).returncode == 0
 
 
-def setting(key: str, default: str = "") -> str:
-    """Read optional clone-local configuration without exposing remote URLs."""
-    return git("config", "--get", key, check=False) or default
+def setting(key: str) -> str:
+    """Read an effective Git configuration value, or an empty string."""
+    return git("config", "--get", key, check=False).strip()
 
 
-def read_version(text: str) -> Version:
-    """Require one precise version assignment while preserving surrounding source."""
-    matches: list[re.Match[str]] = list(ASSIGNMENT.finditer(text))
+def enabled(key: str) -> bool:
+    """Read a Git boolean configuration value, including ``git -c`` overrides."""
+    return git("config", "--bool", "--get", key, check=False).strip() == "true"
+
+
+def primary_branch() -> str:
+    """Return the branch that only receives changes through pull requests."""
+    return setting(f"{CONFIG}.primary") or DEFAULT_PRIMARY
+
+
+def remote_name() -> str:
+    """Return the remote whose primary branch is the version baseline."""
+    return setting(f"{CONFIG}.remote") or "origin"
+
+
+def repository_root() -> Path:
+    """Return the working tree root."""
+    return Path(git("rev-parse", "--show-toplevel").strip())
+
+
+def git_path(name: str) -> Path:
+    """Return an absolute path inside the Git directory."""
+    return Path(git("rev-parse", "--path-format=absolute", "--git-path", name).strip())
+
+
+def version_in(source: str) -> Version:
+    """Read the single version assignment from source text."""
+    matches: list[re.Match[str]] = list(ASSIGNMENT.finditer(source))
     if len(matches) != 1:
-        raise VersioningError(f"{SOURCE} must contain exactly one semantic __version__ assignment")
-    components: list[int] = [int(part) for part in matches[0]["version"].split(".")]
-    return Version(*components)
+        raise VersioningError(f"Expected exactly one version assignment in {VERSION_FILE}")
+    return Version.parse(matches[0].group("version"))
 
 
-def replace_version(text: str, version: Version) -> str:
-    """Replace only version digits, retaining annotations, comments, and formatting."""
-    read_version(text)
-    match: re.Match[str] | None = ASSIGNMENT.search(text)
-    assert match is not None
-    return text[: match.start("version")] + str(version) + text[match.end("version") :]
+def with_version(source: str, version: Version) -> str:
+    """Replace only the version value, preserving annotations, quotes, and comments."""
+    match: re.Match[str] | None = ASSIGNMENT.search(source)
+    if match is None:
+        raise VersioningError(f"Missing version assignment in {VERSION_FILE}")
+    start, end = match.span("version")
+    return source[:start] + str(version) + source[end:]
 
 
-def source_at(revision: str) -> str:
-    """Read a historical or staged version source, allowing pre-migration metadata."""
-    return git("show", f"{revision}:{SOURCE}", check=False, raw=True)
+def version_at(revision: str) -> Version | None:
+    """Read the version committed at a revision, or None when it is unavailable."""
+    if not succeeds("cat-file", "-e", f"{revision}:{VERSION_FILE}"):
+        return None
+    return version_in(git("show", f"{revision}:{VERSION_FILE}"))
 
 
-def version_at(revision: str) -> Version:
-    """Read versions on either side of the centralized-source migration."""
-    text: str = source_at(revision)
-    if text:
-        return read_version(text)
-    metadata: str = git("show", f"{revision}:pyproject.toml")
-    value: object = tomllib.loads(metadata).get("project", {}).get("version")
-    if not isinstance(value, str) or not re.fullmatch(r"\d+\.\d+\.\d+", value):
-        raise VersioningError(f"Cannot determine application version at {revision}")
-    return read_version(f'__version__ = "{value}"')
-
-
-def branch_name() -> str:
-    """Require a branch for allocating new versions; detached replay is handled separately."""
-    branch: str = git("symbolic-ref", "--quiet", "--short", "HEAD", check=False)
-    if not branch:
-        raise VersioningError("Detached HEAD: switch to a branch before allocating a version")
-    return branch
+def current_branch() -> str | None:
+    """Return the checked-out branch, or None for a detached HEAD."""
+    name: str = git("symbolic-ref", "--quiet", "--short", "HEAD", check=False).strip()
+    return name or None
 
 
 def replaying() -> bool:
-    """Identify Git-managed rebase replay, which must retain recorded versions."""
-    return any(
-        Path(git("rev-parse", "--git-path", name)).exists()
-        for name in ("rebase-merge", "rebase-apply")
-    )
+    """Report whether a rebase is replaying commits that already carry versions."""
+    return any(git_path(name).is_dir() for name in ("rebase-merge", "rebase-apply"))
 
 
-def primary_ref() -> str:
-    """Find the primary branch locally or in a new single-branch clone."""
-    primary: str = setting("versioning.primary", "main")
-    remote: str = setting("versioning.remote", "origin")
-    for candidate in (f"refs/heads/{primary}", f"refs/remotes/{remote}/{primary}"):
-        if succeeds("rev-parse", "--verify", candidate):
-            return candidate
-    raise VersioningError(f"Fetch {remote}/{primary} before preparing this branch")
+def merging() -> bool:
+    """Report whether a merge is being concluded."""
+    return git_path("MERGE_HEAD").is_file()
 
 
-def validate_mapping(branch: str, remote: str) -> None:
-    """Refuse configurations whose publication destination differs from the documented one."""
-    upstream_remote: str = setting(f"branch.{branch}.remote")
-    upstream_ref: str = setting(f"branch.{branch}.merge")
-    if upstream_remote and (upstream_remote != remote or upstream_ref != f"refs/heads/{branch}"):
+def has_staged_changes() -> bool:
+    """Report whether the active index differs from HEAD."""
+    return not succeeds("diff", "--cached", "--quiet", "HEAD", "--")
+
+
+def branch_kind(branch: str) -> str:
+    """Return the branch's increment kind; unclassified branches are patches."""
+    value: str = setting(f"branch.{branch}.{CONFIG}Kind")
+    if value and value not in KINDS:
+        raise VersioningError(f"Unknown versioning kind {value!r} for branch {branch}")
+    return KINDS.get(value, "patch")
+
+
+def baseline() -> Version:
+    """Read the published primary branch version that every branch increments."""
+    ref: str = f"refs/remotes/{remote_name()}/{primary_branch()}"
+    published: Version | None = version_at(ref)
+    if published is None:
         raise VersioningError(
-            f"Expected upstream {remote}/{branch}; "
-            "correct the upstream or publication configuration"
+            f"Cannot read {VERSION_FILE} at {ref}; run 'git fetch {remote_name()}' first."
         )
-    if setting(f"remote.{remote}.push") or setting(f"remote.{remote}.pushurl"):
-        raise VersioningError(
-            "Custom push refspecs/pushurl need an explicit publication integration"
-        )
-    if (
-        setting("remote.pushDefault", remote) != remote
-        or setting(f"branch.{branch}.pushRemote", remote) != remote
-    ):
-        raise VersioningError(
-            "Push remote differs from versioning.remote; align them before committing"
-        )
-    refspecs: list[str] = git("config", "--get-all", f"remote.{remote}.fetch").splitlines()
-    if refspecs != [f"+refs/heads/*:refs/remotes/{remote}/*"]:
-        raise VersioningError(
-            "Expected the standard remote fetch refspec; repair it before committing"
-        )
+    return published
 
 
-def publication(branch: str) -> str | None:
-    """Query the actual remote branch; never mistake a pre-push attempt for publication."""
-    remote: str = setting("versioning.remote", "origin")
-    validate_mapping(branch, remote)
-    result: subprocess.CompletedProcess[str] = subprocess.run(
-        ["git", "ls-remote", "--exit-code", "--heads", remote, f"refs/heads/{branch}"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if result.returncode == 2:
+def target_version(current: Version, base: Version, kind: str) -> Version:
+    """Return the branch version: one increment above the base, never lower than current.
+
+    ``current`` is the higher of HEAD's and the staged version. A branch that already
+    holds its increment keeps it. When the primary branch moves past it, for example
+    after another pull request merges, the next commit takes a fresh increment.
+    """
+    if current.major > base.major:
+        return current
+    wanted: Version = base.next_minor() if kind == "minor" else base.next_patch()
+    return max(current, wanted)
+
+
+def write_index(source: str) -> None:
+    """Store version-file content in the active index, keeping its file mode."""
+    entry: str = git("ls-files", "--stage", "--", VERSION_FILE).strip()
+    mode: str = entry.split()[0] if entry else "100644"
+    blob: str = git("hash-object", "-w", "--stdin", "--path", VERSION_FILE, data=source).strip()
+    git("update-index", "--cacheinfo", f"{mode},{blob},{VERSION_FILE}")
+
+
+def write_worktree(version: Version) -> None:
+    """Update the working-tree version value, preserving any unstaged edits."""
+    path: Path = repository_root() / VERSION_FILE
+    if path.is_file():
+        source: str = path.read_text(encoding="utf-8")
+        updated: str = with_version(source, version)
+        if updated != source:
+            path.write_text(updated, encoding="utf-8")
+
+
+def stage(version: Version, staged_source: str) -> None:
+    """Stage only the version value in the active index and mirror it in the worktree."""
+    write_index(with_version(staged_source, version))
+    write_worktree(version)
+
+
+def prepare(merge: bool = False) -> Version | None:
+    """Set the staged version for the commit that Git is about to create."""
+    if replaying():
         return None
-    if result.returncode:
-        raise VersioningError(f"Cannot verify {remote}/{branch}; restore remote access and retry")
-    commit: str = result.stdout.split()[0]
-    if not succeeds("cat-file", "-e", f"{commit}^{{commit}}"):
-        private_ref: str = f"refs/versioning/publications/{branch}"
-        git("fetch", "--no-tags", remote, f"+refs/heads/{branch}:{private_ref}")
-        if git("rev-parse", private_ref) != commit:
-            raise VersioningError("Publication changed during verification; retry the commit")
-    if not succeeds("merge-base", "--is-ancestor", commit, "HEAD"):
-        raise VersioningError(
-            f"{remote}/{branch} is ahead or divergent; fetch and merge/rebase first"
-        )
-    return commit
-
-
-def feature_identity(branch: str) -> str:
-    """Recover feature intent from explicit configuration or unique first-parent history."""
-    intent: str = setting(f"branch.{branch}.versioningIntent")
-    if intent == "fix" or branch == setting("versioning.primary", "main"):
-        return ""
-    identity: str = setting(f"branch.{branch}.versioningFeature")
-    if identity:
-        return identity
-    return history_feature(branch)
-
-
-def history_feature(branch: str, ignore_fix: bool = False) -> str:
-    """Recover durable branch identity, optionally ignoring a later fix classification."""
-    base: str = git("merge-base", "HEAD", primary_ref())
-    history: str = git("log", "--first-parent", "--format=%B%x00", "HEAD")
-    for message in history.split("\0"):
-        if f"Versioning-Branch: {branch}\n" in message:
-            if not ignore_fix and "Versioning-Intent: fix\n" in message:
-                return ""
-            match: re.Match[str] | None = FEATURE.search(message)
-            if match:
-                return match[1]
-    unique_history: str = git("log", "--first-parent", "--format=%B", f"{base}..HEAD")
-    match = FEATURE.search(unique_history)
-    return match[1] if match else ""
-
-
-def allocated(identity: str) -> bool:
-    """Recognize a feature's successful allocation from committed trailers, not hook attempts."""
-    return bool(identity and f"Versioning-Feature: {identity}" in git("log", "--format=%B", "HEAD"))
-
-
-def expected_version(branch: str, head: Version) -> Version:
-    """Compute a branch batch version from verified publication and durable feature identity."""
-    published: str | None = publication(branch)
-    identity: str = feature_identity(branch)
-    if identity and not allocated(identity):
-        return head.advance(feature=True)
-    if published:
-        baseline: Version = version_at(published)
-    elif branch != setting("versioning.primary", "main"):
-        baseline = version_at(git("merge-base", "HEAD", primary_ref()))
-    else:
-        root: str = git("rev-list", "--first-parent", "--max-parents=0", "HEAD").splitlines()[-1]
-        baseline = version_at(root)
-    if head < baseline:
-        raise VersioningError("Local version is below its publication baseline; reconcile history")
-    if head > baseline:
-        return head
-    return head.advance()
-
-
-def meaningful_changes() -> bool:
-    """Exclude a leftover version assignment when all real staged changes were removed."""
-    paths: list[str] = git("diff", "--cached", "--name-only", "--no-renames", "-z").split("\0")
-    paths = [path for path in paths if path]
-    if not paths:
-        return False
-    if paths != [SOURCE] or not source_at("HEAD"):
-        return True
-    return replace_version(source_at("HEAD"), Version(0, 0, 0)) != replace_version(
-        source_at(""), Version(0, 0, 0)
-    )
-
-
-def stage_version(version: Version) -> None:
-    """Change only the version field in the active index and preserve unstaged source edits."""
-    staged: str = source_at("")
-    work_path: Path = Path(SOURCE)
-    working: str = work_path.read_text(encoding="utf-8")
-    if read_version(working) != read_version(staged):
-        raise VersioningError(
-            f"Unstaged version edit in {SOURCE}; stage or resolve that field first"
-        )
-    replacement: str = replace_version(staged, version)
-    if replacement == staged:
-        return
-    update_index(replacement)
-    work_path.write_text(replace_version(working, version), encoding="utf-8")
-
-
-def update_index(source: str) -> None:
-    """Write only the shared source blob into the active index without staging other paths."""
-    mode: str = git("ls-files", "--stage", "--", SOURCE).split()[0]
-    blob: str = git("hash-object", "-w", "--stdin", data=source)
-    git("update-index", "--cacheinfo", mode, blob, SOURCE)
-
-
-def synchronize_index() -> None:
-    """Repair Git's main index after selected-file commits using its prior version as a guard."""
-    if replaying() or not succeeds("rev-parse", "--verify", "HEAD^"):
-        return
-    current: Version = version_at("HEAD")
-    previous: Version = version_at("HEAD^")
-    staged_source: str = source_at("")
-    if not staged_source or current <= previous or read_version(staged_source) != previous:
-        return
-    working: str = Path(SOURCE).read_text(encoding="utf-8")
-    if read_version(working) == current:
-        update_index(replace_version(staged_source, current))
-
-
-def prepare(merge: bool = False) -> None:
-    """Prepare one commit while preserving merges, replay, empty commits, and partial staging."""
-    if replaying() or succeeds("diff", "--cached", "--quiet"):
-        return
-    head: Version = version_at("HEAD")
-    staged: Version = version_at("")
-    if merge or succeeds("rev-parse", "--verify", "MERGE_HEAD"):
-        if staged.major != head.major and os.environ.get("APP_VERSIONING_ALLOW_MAJOR") != "1":
+    branch: str | None = current_branch()
+    if branch is None or not has_staged_changes():
+        return None
+    staged_source: str = git("show", f":{VERSION_FILE}", check=False)
+    if not staged_source:
+        raise VersioningError(f"{VERSION_FILE} is missing from the index.")
+    staged: Version = version_in(staged_source)
+    head: Version | None = version_at("HEAD")
+    if head is None:
+        return staged
+    concluding_merge: bool = merge or merging()
+    if branch == primary_branch():
+        if not concluding_merge and not enabled(f"{CONFIG}.allowPrimary"):
             raise VersioningError(
-                "Merge crosses application majors; reconcile the version explicitly"
+                f"Commits on {branch} are refused: every change needs its own branch.\n"
+                "Move these staged changes to a new branch with 'git switch -c <name>' "
+                "and commit there."
             )
-        stage_version(max(head, staged))
-        return
-    if staged < head:
-        raise VersioningError("A staged version downgrade is not allowed")
-    if staged.major != head.major:
-        if os.environ.get("APP_VERSIONING_ALLOW_MAJOR") != "1":
-            raise VersioningError(
-                "Major change requires explicit approval and APP_VERSIONING_ALLOW_MAJOR=1"
-            )
-        publication(branch_name())
-        stage_version(staged)
-        return
-    if not meaningful_changes():
-        stage_version(head)
-        raise VersioningError("Only a leftover version change was staged; restored it to HEAD")
-    expected: Version = expected_version(branch_name(), head)
-    if staged not in (head, expected):
-        raise VersioningError(f"Unexpected staged version {staged}; expected {head} or {expected}")
-    stage_version(expected)
-
-
-def annotate_message(path: Path, source: str) -> None:
-    """Record feature identity with a successful commit so retries cannot consume a minor."""
-    if replaying() or source in ("merge", "squash") or not meaningful_changes():
-        return
-    branch: str = branch_name()
-    identity: str = feature_identity(branch)
-    message: str = path.read_text(encoding="utf-8")
-    if not identity and setting(f"branch.{branch}.versioningIntent") != "fix":
-        return
-    message = FEATURE.sub("", message).rstrip()
-    message = re.sub(r"(?m)^Versioning-(?:Branch|Intent):[^\n]*\n?", "", message).rstrip()
-    trailers: str = f"Versioning-Branch: {branch}\n"
-    trailers += f"Versioning-Feature: {identity}\n" if identity else "Versioning-Intent: fix\n"
-    path.write_text(message + "\n\n" + trailers, encoding="utf-8")
-
-
-def classify(intent: str) -> None:
-    """Set explicit feature/fix intent without changing source or allocating a version."""
-    branch: str = branch_name()
-    if branch == setting("versioning.primary", "main") and intent == "feature":
-        raise VersioningError("Create a feature branch before classifying feature work")
-    identity: str = setting(f"branch.{branch}.versioningFeature") or history_feature(
-        branch, ignore_fix=True
-    )
-    git("config", "--local", f"branch.{branch}.versioningIntent", intent)
-    if intent == "feature":
-        git("config", "--local", f"branch.{branch}.versioningFeature", identity or uuid.uuid4().hex)
-    print(f"{branch}: {intent}; version will be prepared at commit time")
-
-
-def merge_driver(base: Path, ours: Path, theirs: Path) -> int:
-    """Select the higher compatible version while retaining non-version merge conflicts."""
-    contents: list[str] = [path.read_text(encoding="utf-8") for path in (base, ours, theirs)]
-    versions: list[Version] = [read_version(content) for content in contents]
-    if (
-        versions[1].major != versions[2].major
-        and os.environ.get("APP_VERSIONING_ALLOW_MAJOR") != "1"
-    ):
-        raise VersioningError(
-            "Version merge crosses majors; resolve explicitly and stage the result"
-        )
-    with tempfile.TemporaryDirectory(prefix="unlockshortcut-version-merge-") as directory:
-        paths: list[Path] = [Path(directory) / name for name in ("base", "ours", "theirs")]
-        for path, content in zip(paths, contents, strict=True):
-            path.write_text(replace_version(content, Version(0, 0, 0)), encoding="utf-8")
-        result: subprocess.CompletedProcess[str] = subprocess.run(
-            ["git", "merge-file", "-p", str(paths[1]), str(paths[0]), str(paths[2])],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if not 0 <= result.returncode < 128:
-            raise VersioningError(result.stderr.strip() or "Version merge failed")
-        if result.returncode:
-            conflict: str = result.stdout
-            for match in reversed(list(ASSIGNMENT.finditer(conflict))):
-                conflict = (
-                    conflict[: match.start("version")]
-                    + str(max(versions[1:]))
-                    + conflict[match.end("version") :]
+        if staged < head:
+            stage(head, staged_source)
+            if merge:
+                raise VersioningError(
+                    f"Version {head} is staged for this merge; finish with 'git commit --no-edit'."
                 )
-            ours.write_text(conflict, encoding="utf-8")
-        else:
-            ours.write_text(replace_version(result.stdout, max(versions[1:])), encoding="utf-8")
-        return int(result.returncode != 0)
-
-
-def install(remote: str, primary: str) -> None:
-    """Install repeatable clone-local hooks, refusing to replace existing integrations."""
-    root: Path = Path(git("rev-parse", "--show-toplevel"))
-    common: Path = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir"))
-    managed: Path = common / "versioning-hooks"
-    configured: str = setting("core.hooksPath")
-    if (
-        configured
-        and Path(configured).resolve() != managed.resolve()
-        and configured != setting("versioning.installedHooksPath")
-    ):
+            return head
+        return staged
+    if enabled(f"{CONFIG}.manual"):
+        return staged
+    base: Version = baseline()
+    if staged.major != head.major and staged.major != base.major:
         raise VersioningError(
-            "Existing core.hooksPath: integrate its hooks explicitly before installing"
+            f"Major changes need an explicit request and 'git -c {CONFIG}.manual=true commit'."
         )
-    existing: Path = Path(git("rev-parse", "--git-path", "hooks"))
-    for directory in {existing, managed}:
-        if directory.exists():
-            for hook in directory.iterdir():
-                if hook.is_file() and not hook.name.endswith(".sample"):
-                    if MANAGED not in hook.read_text(encoding="utf-8", errors="replace"):
-                        raise VersioningError(
-                            f"Existing hook {hook.name}: chain it before installing"
-                        )
-    interpreter: str = shlex.quote(sys.executable)
-    script: str = '"$(git rev-parse --show-toplevel)/scripts/app_versioning.py"'
-    driver: str = f"{interpreter} {script} merge-driver '%O' '%A' '%B'"
-    old_driver: str = setting("merge.app-version.driver")
-    if old_driver and old_driver not in (driver, setting("versioning.installedDriver")):
-        raise VersioningError("Existing app-version merge driver: integrate it before installing")
-    if not (root / SOURCE).is_file():
-        raise VersioningError(f"Missing shared source: {SOURCE}")
-    git("remote", "get-url", remote)
-    if not succeeds("show-ref", "--verify", f"refs/heads/{primary}") and not succeeds(
-        "show-ref", "--verify", f"refs/remotes/{remote}/{primary}"
-    ):
-        raise VersioningError(f"Cannot find primary branch {primary}; fetch it before installing")
-    managed.mkdir(parents=True, exist_ok=True)
-    commands: dict[str, str] = {
-        "pre-commit": "prepare",
-        "pre-merge-commit": "prepare --merge",
-        "prepare-commit-msg": 'annotate "$@"',
-        "post-commit": "synchronize-index",
-    }
-    for name, command in commands.items():
-        installed_hook: Path = managed / name
-        installed_hook.write_text(
-            f"#!/bin/sh\n{MANAGED}\nexec {interpreter} {script} {command}\n", encoding="utf-8"
-        )
-        installed_hook.chmod(0o755)
-    for key, value in {
-        "core.hooksPath": str(managed),
-        "merge.app-version.driver": driver,
-        "merge.app-version.name": "Higher compatible application version; retain source edits",
-        "versioning.remote": remote,
-        "versioning.primary": primary,
-        "versioning.installedHooksPath": str(managed),
-        "versioning.installedDriver": driver,
-    }.items():
-        git("config", "--local", key, value)
-    print(f"Installed application version hooks for {remote}/{primary} using {sys.executable}")
+    target: Version = target_version(max(head, staged), base, branch_kind(branch))
+    if target != staged:
+        stage(target, staged_source)
+        if merge:
+            raise VersioningError(
+                f"This merge needs version {target}, now staged; Git does not reread the "
+                "index for merge commits. Finish the merge with 'git commit --no-edit'."
+            )
+    return target
 
 
-def main() -> int:
-    """Dispatch the installer, classification command, and Git hook entry points."""
+def sync() -> None:
+    """After a selected-path commit, bring a lower index version up to HEAD's version."""
+    committed: Version | None = version_at("HEAD")
+    source: str = git("show", f":{VERSION_FILE}", check=False)
+    if committed is None or not source:
+        return
+    if version_in(source) < committed:
+        write_index(with_version(source, committed))
+        write_worktree(committed)
+
+
+def classify(kind: str) -> Version | None:
+    """Record the current branch's increment kind and stage it when commits exist."""
+    branch: str | None = current_branch()
+    if branch is None or branch == primary_branch():
+        raise VersioningError("Classify a named change branch, not the primary branch.")
+    normalized: str = KINDS[kind]
+    git("config", "--local", f"branch.{branch}.{CONFIG}Kind", normalized)
+    base: Version = baseline()
+    head: Version | None = version_at("HEAD")
+    upstream: str = f"refs/remotes/{remote_name()}/{primary_branch()}"
+    ahead: str = git("rev-list", "--count", f"{upstream}..HEAD", check=False).strip()
+    if head is None or ahead in ("", "0"):
+        return None
+    target: Version = target_version(head, base, normalized)
+    if target == head:
+        return None
+    staged_source: str = git("show", f":{VERSION_FILE}")
+    stage(target, staged_source)
+    return target
+
+
+def guard_push(remote: str, lines: list[str]) -> None:
+    """Refuse local pushes that would update or delete the primary branch."""
+    if enabled(f"{CONFIG}.allowPrimary"):
+        return
+    protected: str = f"refs/heads/{primary_branch()}"
+    for line in lines:
+        fields: list[str] = line.split()
+        if len(fields) == 4 and fields[2] == protected:
+            raise VersioningError(
+                f"Pushes to {primary_branch()} on {remote} are refused. Push your branch "
+                "and open a pull request instead."
+            )
+
+
+def check(base_ref: str) -> Version:
+    """Verify that HEAD's version is above the pull request's base branch version."""
+    base: Version | None = version_at(base_ref)
+    head: Version | None = version_at("HEAD")
+    if base is None or head is None:
+        raise VersioningError(f"Cannot read {VERSION_FILE} at HEAD and {base_ref}.")
+    if head <= base:
+        raise VersioningError(
+            f"Version {head} must be above {base} on {base_ref}. Merge the base branch "
+            "into this branch locally, with the versioning hooks installed, and push again."
+        )
+    if head.major == base.major and head not in (base.next_patch(), base.next_minor()):
+        print(f"Note: {base} -> {head} is more than one increment.", file=sys.stderr)
+    return head
+
+
+def merge_versions(base: Path, ours: Path, theirs: Path) -> int:
+    """Merge driver: keep the higher version and merge all other edits normally."""
+    texts: list[str] = [path.read_text(encoding="utf-8") for path in (base, ours, theirs)]
+    try:
+        selected: Version = max(version_in(texts[1]), version_in(texts[2]))
+        anchor: Version = version_in(texts[0])
+    except VersioningError:
+        return subprocess.run(
+            ["git", "merge-file", str(ours), str(base), str(theirs)], check=False
+        ).returncode
+    normalized: list[str] = [with_version(text, anchor) for text in texts]
+    with tempfile.TemporaryDirectory() as directory:
+        paths: list[Path] = [Path(directory) / name for name in ("base", "ours", "theirs")]
+        for path, text in zip(paths, normalized, strict=True):
+            path.write_text(text, encoding="utf-8")
+        status: int = subprocess.run(
+            ["git", "merge-file", str(paths[1]), str(paths[0]), str(paths[2])], check=False
+        ).returncode
+        merged: str = paths[1].read_text(encoding="utf-8")
+    if status:
+        ours.write_text(merged, encoding="utf-8")
+        return status
+    ours.write_text(with_version(merged, selected), encoding="utf-8")
+    return 0
+
+
+def owned(path: Path) -> bool:
+    """Report whether a hook file was written by this or an earlier versioning tool."""
+    text: str = path.read_text(encoding="utf-8", errors="replace")
+    return HOOK_MARKER in text or any(marker in text for marker in LEGACY_MARKERS)
+
+
+def install() -> None:
+    """Install or upgrade clone-local hooks, refusing to replace unrelated ones."""
+    root: Path = repository_root()
+    if not (root / VERSION_FILE).is_file():
+        raise VersioningError(f"Missing version source {VERSION_FILE}.")
+    hooks_path: str = setting("core.hooksPath")
+    legacy_directory: Path | None = None
+    if hooks_path:
+        candidate: Path = Path(hooks_path)
+        if not candidate.is_absolute():
+            candidate = root / candidate
+        files: list[Path] = [
+            item
+            for item in (candidate.iterdir() if candidate.is_dir() else [])
+            if item.is_file() and not item.name.endswith(".sample")
+        ]
+        if not files or not all(owned(item) for item in files):
+            raise VersioningError(
+                f"core.hooksPath is set to {hooks_path}; integrate these hooks there manually."
+            )
+        legacy_directory = candidate
+    common: str = git("rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+    directory: Path = Path(common) / "hooks"
+    if directory != legacy_directory:
+        for name in (*HOOKS, *LEGACY_HOOKS):
+            path: Path = directory / name
+            if path.is_file() and not owned(path):
+                raise VersioningError(
+                    f"Existing hook {path} is not managed here; chain it manually first."
+                )
+    command: str = (
+        f"{shlex.quote(str(Path(sys.executable).absolute()))} "
+        f'"$(git rev-parse --show-toplevel)/{SCRIPT}"'
+    )
+    driver: str = f'{command} merge "%O" "%A" "%B"'
+    existing: str = setting(f"merge.{MERGE_DRIVER}.driver")
+    if existing and Path(SCRIPT).name not in existing:
+        raise VersioningError(f"Existing merge driver {MERGE_DRIVER} is not managed here.")
+    if legacy_directory is not None:
+        git("config", "--local", "--unset", "core.hooksPath")
+        for item in legacy_directory.iterdir():
+            if item.is_file():
+                item.unlink()
+    directory.mkdir(parents=True, exist_ok=True)
+    for name in LEGACY_HOOKS:
+        stale: Path = directory / name
+        if stale.is_file() and owned(stale):
+            stale.unlink()
+    for name, action in HOOKS.items():
+        hook: Path = directory / name
+        hook.write_text(f"#!/bin/sh\n{HOOK_MARKER}\nexec {command} {action}\n", encoding="utf-8")
+        hook.chmod(0o755)
+    git("config", "--local", f"merge.{MERGE_DRIVER}.name", f"{PROJECT} application version")
+    git("config", "--local", f"merge.{MERGE_DRIVER}.driver", driver)
+    print(f"Installed {PROJECT} versioning hooks; baseline {remote_name()}/{primary_branch()}.")
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Dispatch the command-line interface used by hooks, CI, and maintainers."""
     parser: argparse.ArgumentParser = argparse.ArgumentParser(description=__doc__)
     commands: argparse._SubParsersAction[argparse.ArgumentParser] = parser.add_subparsers(
         dest="command", required=True
     )
-    installer: argparse.ArgumentParser = commands.add_parser("install")
-    installer.add_argument("--remote", default="origin")
-    installer.add_argument("--primary", default="main")
-    classifier: argparse.ArgumentParser = commands.add_parser("classify")
-    classifier.add_argument("intent", choices=("feature", "fix"))
-    preparer: argparse.ArgumentParser = commands.add_parser("prepare")
-    preparer.add_argument("--merge", action="store_true")
-    commands.add_parser("synchronize-index")
-    annotator: argparse.ArgumentParser = commands.add_parser("annotate")
-    annotator.add_argument("path", type=Path)
-    annotator.add_argument("source", nargs="?", default="")
-    annotator.add_argument("commit", nargs="?")
-    merger: argparse.ArgumentParser = commands.add_parser("merge-driver")
-    for name in ("base", "ours", "theirs"):
-        merger.add_argument(name, type=Path)
-    arguments: argparse.Namespace = parser.parse_args()
+    commands.add_parser("install", help="install or upgrade this clone's hooks")
+    prepare_parser: argparse.ArgumentParser = commands.add_parser("prepare")
+    prepare_parser.add_argument("--merge", action="store_true")
+    commands.add_parser("sync")
+    for name in ("kind", "classify"):
+        kind_parser: argparse.ArgumentParser = commands.add_parser(
+            name, help="set this branch to a patch (default) or minor increment"
+        )
+        kind_parser.add_argument("kind", choices=sorted(KINDS))
+    push_parser: argparse.ArgumentParser = commands.add_parser("guard-push")
+    push_parser.add_argument("remote", nargs="?", default="")
+    push_parser.add_argument("url", nargs="?", default="")
+    check_parser: argparse.ArgumentParser = commands.add_parser(
+        "check", help="verify a pull request raises the version above its base"
+    )
+    check_parser.add_argument("--base", required=True)
+    merge_parser: argparse.ArgumentParser = commands.add_parser("merge")
+    merge_parser.add_argument("files", nargs=3, type=Path)
+    arguments: argparse.Namespace = parser.parse_args(argv)
     try:
         if arguments.command == "install":
-            install(arguments.remote, arguments.primary)
-        elif arguments.command == "classify":
-            classify(arguments.intent)
+            install()
         elif arguments.command == "prepare":
-            prepare(arguments.merge)
-        elif arguments.command == "annotate":
-            annotate_message(arguments.path, arguments.source)
-        elif arguments.command == "synchronize-index":
-            synchronize_index()
-        elif arguments.command == "merge-driver":
-            return merge_driver(arguments.base, arguments.ours, arguments.theirs)
-    except (VersioningError, OSError, ValueError) as error:
-        print(f"Application versioning: {error}", file=sys.stderr)
+            version: Version | None = prepare(merge=arguments.merge)
+            if version is not None:
+                print(f"{PROJECT} version: {version}")
+        elif arguments.command == "sync":
+            sync()
+        elif arguments.command in ("kind", "classify"):
+            staged: Version | None = classify(arguments.kind)
+            print(f"Branch increment: {KINDS[arguments.kind]}")
+            if staged is not None:
+                print(f"Staged {VERSION_FILE} at {staged}; commit it on this branch.")
+        elif arguments.command == "guard-push":
+            guard_push(arguments.remote, sys.stdin.read().splitlines())
+        elif arguments.command == "check":
+            print(f"{PROJECT} version: {check(arguments.base)}")
+        else:
+            return merge_versions(*arguments.files)
+    except (OSError, VersioningError) as error:
+        print(f"Versioning: {error}", file=sys.stderr)
         return 1
     return 0
 
