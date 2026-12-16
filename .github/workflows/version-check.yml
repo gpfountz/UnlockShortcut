@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 Greg Pfountz
+# SPDX-License-Identifier: GPL-3.0-only
+# See LICENSE for license terms and the warranty disclaimer.
+
+# Every pull request must raise the application version above its base branch.
+# Dependabot pull requests are skipped; a skipped job satisfies a required check.
+name: Version check
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Version check
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Compare the pull request version with its base branch
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: python3 scripts/app_versioning.py check --base "origin/$BASE_REF"
