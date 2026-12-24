@@ -17,6 +17,7 @@ import logging
 import subprocess
 import time
 from collections.abc import Callable
+from enum import Enum
 from typing import Final
 
 TMUTIL_EXECUTABLE: Final[str] = "/usr/bin/tmutil"
@@ -27,6 +28,61 @@ RUNNING_MARKER: Final[str] = "Running = 1;"
 SECONDS_PER_MINUTE: Final[int] = 60
 START_CONFIRMATION_ATTEMPTS: Final[int] = 5
 START_CONFIRMATION_DELAY_SECONDS: Final[float] = 1.0
+STOP_SETTLE_SECONDS: Final[float] = 120.0
+LOG_EXECUTABLE: Final[str] = "/usr/bin/log"
+OUTCOME_PREDICATE: Final[str] = (
+    'subsystem == "com.apple.TimeMachine" AND category == "BackupDispatching"'
+)
+SUCCEEDED_MARKER: Final[str] = "] Backup succeeded"
+FAILED_MARKER: Final[str] = "] Backup failed:"
+CANCELLED_MARKER: Final[str] = "] Backup cancelled:"
+DROPPED_REQUEST_MARKER: Final[str] = "BACKUP_IN_PROGRESS_REQUEST_DROPPED"
+
+
+class BackupOutcome(Enum):
+    """The result macOS logged for a finished backup."""
+
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    UNKNOWN = "unknown"
+
+
+OUTCOME_MARKERS: Final[dict[str, BackupOutcome]] = {
+    SUCCEEDED_MARKER: BackupOutcome.SUCCEEDED,
+    FAILED_MARKER: BackupOutcome.FAILED,
+    CANCELLED_MARKER: BackupOutcome.CANCELLED,
+}
+
+
+def outcome_command(since: float) -> tuple[str, ...]:
+    """Return the command that reads backup results logged since a Unix time."""
+    return (
+        LOG_EXECUTABLE,
+        "show",
+        "--start",
+        f"@{int(since)}",
+        "--info",
+        "--style",
+        "compact",
+        "--predicate",
+        OUTCOME_PREDICATE,
+    )
+
+
+def latest_outcome(log_output: str) -> BackupOutcome:
+    """Return the last backup result in macOS log output.
+
+    A request dropped because another backup was running is also logged as a
+    failure, but it says nothing about the running backup, so it is ignored.
+    """
+    for line in reversed(log_output.splitlines()):
+        if DROPPED_REQUEST_MARKER in line:
+            continue
+        for marker, outcome in OUTCOME_MARKERS.items():
+            if marker in line:
+                return outcome
+    return BackupOutcome.UNKNOWN
 
 
 class BackupScheduler:
@@ -51,16 +107,17 @@ class BackupScheduler:
         self._clock: Callable[[], float] = clock
         self._sleep: Callable[[float], None] = sleep
         self._locked: bool = False
-        self._stop_pending: bool = False
+        self._last_seen_stopping: float | None = None
         self._last_started: float | None = None
+        self._unchecked_since: float | None = None
 
     @property
     def locked(self) -> bool:
         """Return whether the scheduler believes the screen is locked."""
         return self._locked
 
-    def _run_tmutil(self, command: tuple[str, ...]) -> subprocess.CompletedProcess[str] | None:
-        """Run one tmutil command, returning its result only when it succeeded."""
+    def _run_command(self, command: tuple[str, ...]) -> subprocess.CompletedProcess[str] | None:
+        """Run one command, returning its result only when it succeeded."""
         result: subprocess.CompletedProcess[str] = self._execute(
             list(command), capture_output=True, check=False, text=True
         )
@@ -76,7 +133,7 @@ class BackupScheduler:
 
     def _backup_is_running(self) -> bool:
         """Return whether tmutil reports a backup in progress."""
-        result: subprocess.CompletedProcess[str] | None = self._run_tmutil(STATUS_COMMAND)
+        result: subprocess.CompletedProcess[str] | None = self._run_command(STATUS_COMMAND)
         return result is not None and RUNNING_MARKER in result.stdout
 
     def _backup_is_due(self) -> bool:
@@ -102,33 +159,75 @@ class BackupScheduler:
 
         macOS runs one backup at a time and silently drops further requests.
         """
-        if self._stop_pending:
+        now: float = self._clock()
+        if self._last_seen_stopping is not None:
             logging.info("Previous Time Machine backup is still stopping; will check again")
+            self._last_seen_stopping = now
             return
         logging.info("A Time Machine backup is already running; not starting another")
+        self._record_started(now)
+
+    def _record_started(self, since: float) -> None:
+        """Begin the interval and remember to check this backup's result."""
         self._last_started = self._clock()
+        self._unchecked_since = since
+
+    def _stop_is_settling(self) -> bool:
+        """Return whether macOS may still be disconnecting a stopped backup's disk.
+
+        A backup started during that cleanup fails as the disk is unmounted.
+        """
+        if self._last_seen_stopping is None:
+            return False
+        return self._clock() - self._last_seen_stopping < STOP_SETTLE_SECONDS
+
+    def _check_finished_backup(self) -> None:
+        """Make another backup due if the last one ended in failure.
+
+        A backup the user cancelled, or one with no logged result, keeps its
+        interval so that it is not restarted every few minutes.
+        """
+        if self._unchecked_since is None or self._backup_is_running():
+            return
+        result: subprocess.CompletedProcess[str] | None = self._run_command(
+            outcome_command(self._unchecked_since)
+        )
+        outcome: BackupOutcome = (
+            BackupOutcome.UNKNOWN if result is None else latest_outcome(result.stdout)
+        )
+        self._unchecked_since = None
+        if outcome is BackupOutcome.FAILED:
+            logging.warning("Time Machine backup failed; another is due now")
+            self._last_started = None
+        else:
+            logging.info("Time Machine backup result: %s", outcome.value)
 
     def _request_backup(self) -> None:
         """Request a backup, starting the interval only once it is seen running."""
         logging.info("Starting Time Machine backup")
-        if self._run_tmutil(START_BACKUP_COMMAND) is None:
+        requested_at: float = self._clock()
+        if self._run_command(START_BACKUP_COMMAND) is None:
             return
         if self._backup_start_is_confirmed():
-            self._last_started = self._clock()
+            self._record_started(requested_at)
         else:
             logging.warning("Time Machine backup did not start; will check again")
 
     def start_backup_if_due(self) -> None:
-        """Start a backup when unlocked, due, and no other backup is running."""
+        """Start a backup when unlocked, due, and clear of any other backup."""
         if self._locked:
             logging.debug("Screen locked; not starting a Time Machine backup")
             return
+        self._check_finished_backup()
         if not self._backup_is_due():
             return
         if self._backup_is_running():
             self._handle_backup_already_running()
             return
-        self._stop_pending = False
+        if self._stop_is_settling():
+            logging.info("Previous Time Machine backup just stopped; will check again")
+            return
+        self._last_seen_stopping = None
         self._request_backup()
 
     def handle_lock(self) -> None:
@@ -136,14 +235,15 @@ class BackupScheduler:
 
         A stopped backup no longer counts toward the interval, so a
         replacement starts at the first unlock or periodic check after it has
-        finished stopping, which can take a minute.
+        finished stopping and macOS has had time to disconnect its disk.
         """
         self._locked = True
         if self._stop_on_lock and self._backup_is_running():
             logging.info("Screen locked; stopping the running Time Machine backup")
-            if self._run_tmutil(STOP_BACKUP_COMMAND) is not None:
+            if self._run_command(STOP_BACKUP_COMMAND) is not None:
                 self._last_started = None
-                self._stop_pending = True
+                self._unchecked_since = None
+                self._last_seen_stopping = self._clock()
 
     def handle_unlock(self) -> None:
         """Record the unlocked session and start a backup if one is due."""
