@@ -244,16 +244,36 @@ def validate_environment(deployment: Deployment, python: Path) -> None:
     )
 
 
+def stable_interpreter(python: Path) -> Path:
+    """Return Homebrew's upgrade-proof path to an interpreter, or the given path elsewhere.
+
+    Homebrew deletes versioned ``Cellar/<formula>/<version>`` directories after upgrades,
+    but keeps ``opt/<formula>`` linked to the installed version of the same formula.
+    """
+    resolved: Path = python.resolve()
+    cellar: Path
+    formula: str
+    remainder: list[str]
+    for cellar in resolved.parents:
+        if cellar.name == "Cellar":
+            formula, _version, *remainder = resolved.relative_to(cellar).parts
+            candidate: Path = cellar.parent.joinpath("opt", formula, *remainder)
+            if candidate.exists() and candidate.samefile(resolved):
+                return candidate
+    return python
+
+
 def install_wheel(deployment: Deployment, wheel: Path, python: Path) -> None:
     """Install offline into a fresh venv, restoring the previous one on validation failure."""
     environment: Path = deployment.installation / ".venv"
     backup: Path = deployment.installation / f".venv-backup-{uuid.uuid4().hex}"
     existing: bool = environment.exists() or environment.is_symlink()
+    interpreter: Path = stable_interpreter(python)
     run("/usr/bin/sudo", "/bin/mkdir", "-p", str(deployment.installation))
     if existing:
         run("/usr/bin/sudo", "/bin/mv", str(environment), str(backup))
     try:
-        run("/usr/bin/sudo", str(python), "-m", "venv", str(environment))
+        run("/usr/bin/sudo", str(interpreter), "-m", "venv", str(environment))
         install_prepared_wheel(deployment, wheel)
     except (OSError, ValueError, subprocess.CalledProcessError):
         run("/usr/bin/sudo", "/bin/rm", "-rf", str(environment))

@@ -95,6 +95,9 @@ existing deployment environment or installed LaunchAgent plist. On each run it:
    Existing configuration, daily progress in `state.json`, and logs are preserved.
 4. Unloads a running job, backs up the old application environment by renaming it,
    and creates `/usr/local/UnlockStorage/.venv` using the same Python as preflight.
+   A Homebrew Python is referenced through its stable `opt` path, so patch upgrades
+   such as 3.15.2 to 3.15.3 do not break the installed daemon. Rerun the script if
+   you remove that Python formula, for example after moving to a new minor version.
    It installs the application and dependencies offline from the prepared wheels,
    using `sudo` only for application installation. It reinstalls the current
    checkout even if its version has not changed. Installation or validation failure
