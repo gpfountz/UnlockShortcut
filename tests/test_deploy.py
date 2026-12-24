@@ -381,6 +381,48 @@ def test_license_integrity_failure_stops_before_build(
     assert not any("wheel" in command or command[0] == "/usr/bin/sudo" for command in commands)
 
 
+def homebrew_python(prefix: Path) -> Path:
+    """Create a minimal Homebrew layout and return a venv link to its versioned interpreter."""
+    versioned: Path = prefix / "Cellar/python@3.15/3.15.3"
+    (versioned / "bin").mkdir(parents=True)
+    (versioned / "bin/python3.15").touch()
+    (prefix / "opt").mkdir()
+    (prefix / "opt/python@3.15").symlink_to(versioned)
+    link: Path = prefix / "venv/bin/python"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(versioned / "bin/python3.15")
+    return link
+
+
+def test_homebrew_interpreter_uses_stable_path(tmp_path: Path) -> None:
+    """A versioned Homebrew interpreter maps to the link that survives patch upgrades."""
+    prefix: Path = tmp_path.resolve()
+    python: Path = homebrew_python(prefix)
+    assert deploy.stable_interpreter(python) == prefix / "opt/python@3.15/bin/python3.15"
+
+
+def test_interpreter_without_stable_path_is_unchanged(tmp_path: Path) -> None:
+    """Other interpreters, and Homebrew ones lacking an opt link, are used as given."""
+    ordinary: Path = tmp_path / "python"
+    ordinary.touch()
+    assert deploy.stable_interpreter(ordinary) == ordinary
+    python: Path = homebrew_python(tmp_path.resolve())
+    (tmp_path / "opt/python@3.15").unlink()
+    assert deploy.stable_interpreter(python) == python
+
+
+def test_installed_environment_is_created_from_stable_interpreter(
+    environment: tuple[deploy.Deployment, list[tuple[str, ...]], dict[str, bool]],
+    tmp_path: Path,
+) -> None:
+    """The privileged venv command receives the stable path rather than the versioned one."""
+    deployment, commands, _state = environment
+    prefix: Path = tmp_path.resolve() / "homebrew"
+    deploy.install_wheel(deployment, tmp_path / "app.whl", homebrew_python(prefix))
+    creation: tuple[str, ...] = next(command for command in commands if "venv" in command)
+    assert creation[:2] == ("/usr/bin/sudo", str(prefix / "opt/python@3.15/bin/python3.15"))
+
+
 def test_failed_first_install_removes_partial_environment(
     environment: tuple[deploy.Deployment, list[tuple[str, ...]], dict[str, bool]],
 ) -> None:
