@@ -25,6 +25,8 @@ STOP_BACKUP_COMMAND: Final[tuple[str, ...]] = (TMUTIL_EXECUTABLE, "stopbackup")
 STATUS_COMMAND: Final[tuple[str, ...]] = (TMUTIL_EXECUTABLE, "status")
 RUNNING_MARKER: Final[str] = "Running = 1;"
 SECONDS_PER_MINUTE: Final[int] = 60
+START_CONFIRMATION_ATTEMPTS: Final[int] = 5
+START_CONFIRMATION_DELAY_SECONDS: Final[float] = 1.0
 
 
 class BackupScheduler:
@@ -36,6 +38,7 @@ class BackupScheduler:
         stop_on_lock: bool,
         execute: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
         clock: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         """Create a scheduler that assumes the session starts unlocked.
 
@@ -46,7 +49,9 @@ class BackupScheduler:
         self._stop_on_lock: bool = stop_on_lock
         self._execute: Callable[..., subprocess.CompletedProcess[str]] = execute
         self._clock: Callable[[], float] = clock
+        self._sleep: Callable[[float], None] = sleep
         self._locked: bool = False
+        self._stop_pending: bool = False
         self._last_started: float | None = None
 
     @property
@@ -80,28 +85,65 @@ class BackupScheduler:
             return True
         return self._clock() - self._last_started >= self._interval_seconds
 
+    def _backup_start_is_confirmed(self) -> bool:
+        """Return whether a requested backup is seen running within a few seconds.
+
+        ``tmutil startbackup`` succeeds even when macOS drops the request, so its
+        exit status alone does not show that a backup began.
+        """
+        for _attempt in range(START_CONFIRMATION_ATTEMPTS):
+            if self._backup_is_running():
+                return True
+            self._sleep(START_CONFIRMATION_DELAY_SECONDS)
+        return False
+
+    def _handle_backup_already_running(self) -> None:
+        """Wait for a stopping backup, or count any other running backup as this one.
+
+        macOS runs one backup at a time and silently drops further requests.
+        """
+        if self._stop_pending:
+            logging.info("Previous Time Machine backup is still stopping; will check again")
+            return
+        logging.info("A Time Machine backup is already running; not starting another")
+        self._last_started = self._clock()
+
+    def _request_backup(self) -> None:
+        """Request a backup, starting the interval only once it is seen running."""
+        logging.info("Starting Time Machine backup")
+        if self._run_tmutil(START_BACKUP_COMMAND) is None:
+            return
+        if self._backup_start_is_confirmed():
+            self._last_started = self._clock()
+        else:
+            logging.warning("Time Machine backup did not start; will check again")
+
     def start_backup_if_due(self) -> None:
-        """Start a backup when the session is unlocked and the interval has elapsed."""
+        """Start a backup when unlocked, due, and no other backup is running."""
         if self._locked:
             logging.debug("Screen locked; not starting a Time Machine backup")
             return
         if not self._backup_is_due():
             return
-        logging.info("Starting Time Machine backup")
-        if self._run_tmutil(START_BACKUP_COMMAND) is not None:
-            self._last_started = self._clock()
+        if self._backup_is_running():
+            self._handle_backup_already_running()
+            return
+        self._stop_pending = False
+        self._request_backup()
 
     def handle_lock(self) -> None:
         """Record the locked session and optionally stop a running backup.
 
-        A stopped backup no longer counts toward the interval, so the next unlock
-        starts a replacement backup immediately.
+        A stopped backup no longer counts toward the interval, so a
+        replacement starts at the first unlock or periodic check after it has
+        finished stopping, which can take a minute.
         """
         self._locked = True
         if self._stop_on_lock and self._backup_is_running():
             logging.info("Screen locked; stopping the running Time Machine backup")
             if self._run_tmutil(STOP_BACKUP_COMMAND) is not None:
                 self._last_started = None
+                self._stop_pending = True
 
     def handle_unlock(self) -> None:
         """Record the unlocked session and start a backup if one is due."""
