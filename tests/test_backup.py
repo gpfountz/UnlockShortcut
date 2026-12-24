@@ -10,11 +10,35 @@ from unlockshortcut.backup import (
     START_BACKUP_COMMAND,
     STATUS_COMMAND,
     STOP_BACKUP_COMMAND,
+    BackupOutcome,
     BackupScheduler,
+    latest_outcome,
+    outcome_command,
 )
 
 RUNNING_STATUS: str = "Backup session status:\n{\n    Running = 1;\n}\n"
 IDLE_STATUS: str = "Backup session status:\n{\n    Running = 0;\n}\n"
+# Result lines copied from the macOS log on December 24, 2026.
+LOG_PREFIX: str = "backupd[19977:15126b] [com.apple.TimeMachine:BackupDispatching] "
+REQUESTED_LOG: str = (
+    f"2026-12-24 15:24:01.395 I  {LOG_PREFIX}Backup requested to next destination in rotation. "
+    "specifiedOptions: TMBackupOptions(rawValue: 1)\n"
+)
+SUCCEEDED_LOG: str = (
+    f"2026-12-24 10:38:32.040 I  {LOG_PREFIX}Backup succeeded\nElapsed time: About 23 minutes\n"
+)
+CANCELLED_LOG: str = (
+    f"2026-12-24 15:23:54.776 I  {LOG_PREFIX}Backup cancelled: BACKUP_CANCELED (22)\n"
+)
+FAILED_LOG: str = (
+    f"2026-12-24 15:24:03.837 E  {LOG_PREFIX}Backup failed: "
+    "BACKUP_FAILED_DISCONNECTED_NETWORK (26)\n"
+    'underlying error: Error Domain=com.apple.backupd.ErrorDomain Code=19 "(null)"\n'
+)
+DROPPED_LOG: str = (
+    f"2026-12-24 09:58:25.706 E  {LOG_PREFIX}Backup failed: "
+    "BACKUP_IN_PROGRESS_REQUEST_DROPPED (46)\n"
+)
 
 
 class FakeTmutil:
@@ -25,6 +49,7 @@ class FakeTmutil:
         self.running: bool = running
         self.drops_requests: bool = False
         self.start_return_code: int = start_return_code
+        self.log_output: str = SUCCEEDED_LOG
 
     @property
     def start_count(self) -> int:
@@ -39,6 +64,8 @@ class FakeTmutil:
         status: str = RUNNING_STATUS if self.running else IDLE_STATUS
         return_code: int = self.start_return_code if tuple(command) == START_BACKUP_COMMAND else 0
         stdout: str = status if tuple(command) == STATUS_COMMAND else ""
+        if command[0] == "/usr/bin/log":
+            stdout = self.log_output
         return subprocess.CompletedProcess(command, return_code, stdout=stdout, stderr="error")
 
 
@@ -214,7 +241,7 @@ def test_unlock_restarts_backup_stopped_on_lock() -> None:
     clock.now += 4 * 60
     scheduler.handle_lock()
     tmutil.running = False
-    clock.now += 60
+    clock.now += 3 * 60
     scheduler.handle_unlock()
 
     assert tmutil.commands.count(STOP_BACKUP_COMMAND) == 1
@@ -235,3 +262,79 @@ def test_unlock_waits_after_lock_when_backup_had_finished() -> None:
 
     assert STOP_BACKUP_COMMAND not in tmutil.commands
     assert tmutil.start_count == 1
+
+
+def test_latest_outcome_reads_real_log_lines() -> None:
+    assert latest_outcome(REQUESTED_LOG + SUCCEEDED_LOG) is BackupOutcome.SUCCEEDED
+    assert latest_outcome(REQUESTED_LOG + CANCELLED_LOG) is BackupOutcome.CANCELLED
+    assert latest_outcome(CANCELLED_LOG + REQUESTED_LOG + FAILED_LOG) is BackupOutcome.FAILED
+    assert latest_outcome(SUCCEEDED_LOG + DROPPED_LOG) is BackupOutcome.SUCCEEDED
+    assert latest_outcome(REQUESTED_LOG) is BackupOutcome.UNKNOWN
+
+
+def _run_backup_then_check(log_output: str) -> FakeTmutil:
+    """Start a backup, end it with the given log, and check five minutes later."""
+    tmutil: FakeTmutil = FakeTmutil()
+    clock: FakeClock = FakeClock()
+    scheduler: BackupScheduler = _scheduler(tmutil, clock)
+
+    scheduler.start_backup_if_due()
+    tmutil.running = False
+    tmutil.log_output = log_output
+    clock.now += 5 * 60
+    scheduler.start_backup_if_due()
+    return tmutil
+
+
+def test_failed_backup_is_retried_at_next_check() -> None:
+    tmutil: FakeTmutil = _run_backup_then_check(REQUESTED_LOG + FAILED_LOG)
+
+    assert outcome_command(1_000_000.0) in tmutil.commands
+    assert tmutil.start_count == 2
+
+
+def test_other_results_wait_for_interval() -> None:
+    for log_output in (SUCCEEDED_LOG, CANCELLED_LOG, REQUESTED_LOG, ""):
+        assert _run_backup_then_check(log_output).start_count == 1
+
+
+def test_result_is_not_read_while_backup_is_running_or_read_twice() -> None:
+    tmutil: FakeTmutil = FakeTmutil()
+    clock: FakeClock = FakeClock()
+    scheduler: BackupScheduler = _scheduler(tmutil, clock)
+    log_command: tuple[str, ...] = outcome_command(clock.now)
+
+    scheduler.start_backup_if_due()
+    clock.now += 5 * 60
+    scheduler.start_backup_if_due()
+    assert log_command not in tmutil.commands
+
+    tmutil.running = False
+    for _check in range(2):
+        clock.now += 5 * 60
+        scheduler.start_backup_if_due()
+
+    assert tmutil.commands.count(log_command) == 1
+
+
+def test_restart_waits_while_stopped_backup_disconnects() -> None:
+    """Replay December 24: locked 3:23:34 PM, stopped by 3:23:54, unlocked 3:24:01."""
+    tmutil: FakeTmutil = FakeTmutil()
+    clock: FakeClock = FakeClock()
+    scheduler: BackupScheduler = _scheduler(tmutil, clock)
+
+    scheduler.start_backup_if_due()
+    clock.now += 11 * 60
+    scheduler.handle_lock()
+    tmutil.running = False
+    clock.now += 27
+    scheduler.handle_unlock()
+    assert tmutil.start_count == 1
+
+    clock.now += 60
+    scheduler.start_backup_if_due()
+    assert tmutil.start_count == 1
+
+    clock.now += 5 * 60
+    scheduler.start_backup_if_due()
+    assert tmutil.start_count == 2

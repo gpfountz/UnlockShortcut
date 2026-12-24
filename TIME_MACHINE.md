@@ -21,15 +21,19 @@ some encrypted files can't be read while the Mac is locked.
   `backup_interval_minutes` have passed since it last started a backup. The
   interval begins only once `tmutil status` shows the backup running; otherwise
   UnlockShortcut tries again at the next check.
+- When a backup ends, the next check reads its result from the macOS log. If it
+  failed, UnlockShortcut starts another right away instead of waiting for the
+  interval. While the backup disk can't be reached, that means a new attempt every
+  five minutes. A backup you cancel yourself still waits for the interval.
 - If another backup, such as one from **Back Up Now**, is already running when one
   is due, UnlockShortcut counts it instead of starting a second.
 - Nothing is started while the screen is locked, including during dark wakes.
 - With `stop_backup_on_lock = true` (the default), locking the screen or closing
   the lid runs `tmutil stopbackup` if `tmutil status` reports a running backup.
   macOS then shows a "Backup Not Completed… was skipped" notification, and the
-  next unlock restarts the backup without waiting for the interval. Stopping can
-  take a minute, so after a quick lock and unlock the restart waits for the next
-  five-minute check.
+  next unlock restarts the backup without waiting for the interval. Stopping the
+  backup and disconnecting its disk can take over a minute, so after a lock and
+  unlock within two minutes the restart waits for the next five-minute check.
 - The daemon assumes the screen is unlocked when it starts, which is the case at
   login and during deployment.
 
