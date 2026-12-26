@@ -9,6 +9,7 @@ loses its SMB connection, which macOS reports as "Disk Not Ejected Properly".
 When automatic backups are turned off with ``sudo tmutil disable``, this
 scheduler replaces them with backups that start only while the screen is
 unlocked, and optionally stops a running backup as soon as the screen locks.
+Backups can be due at a fixed interval or once per local calendar day.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import logging
 import subprocess
 import time
 from collections.abc import Callable
+from datetime import date, datetime
 from enum import Enum
 from typing import Final
 
@@ -55,6 +57,11 @@ OUTCOME_MARKERS: Final[dict[str, BackupOutcome]] = {
 }
 
 
+def local_date(timestamp: float) -> date:
+    """Return the local calendar date of a Unix time."""
+    return datetime.fromtimestamp(timestamp).date()
+
+
 def outcome_command(since: float) -> tuple[str, ...]:
     """Return the command that reads backup results logged since a Unix time."""
     return (
@@ -86,7 +93,7 @@ def latest_outcome(log_output: str) -> BackupOutcome:
 
 
 class BackupScheduler:
-    """Starts Time Machine backups at an interval, but only while unlocked."""
+    """Starts Time Machine backups at an interval or daily, but only while unlocked."""
 
     def __init__(
         self,
@@ -95,13 +102,17 @@ class BackupScheduler:
         execute: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
         clock: Callable[[], float] = time.time,
         sleep: Callable[[float], None] = time.sleep,
+        daily: bool = False,
     ) -> None:
         """Create a scheduler that assumes the session starts unlocked.
 
-        The daemon starts at login, when the session is unlocked. Wall-clock time
-        is used because the monotonic clock stops advancing while the Mac sleeps.
+        With ``daily`` set, a backup is due once per local calendar day and
+        ``interval_minutes`` is ignored. The daemon starts at login, when the
+        session is unlocked. Wall-clock time is used because the monotonic clock
+        stops advancing while the Mac sleeps.
         """
         self._interval_seconds: int = interval_minutes * SECONDS_PER_MINUTE
+        self._daily: bool = daily
         self._stop_on_lock: bool = stop_on_lock
         self._execute: Callable[..., subprocess.CompletedProcess[str]] = execute
         self._clock: Callable[[], float] = clock
@@ -137,9 +148,16 @@ class BackupScheduler:
         return result is not None and RUNNING_MARKER in result.stdout
 
     def _backup_is_due(self) -> bool:
-        """Return whether the interval has elapsed since the last started backup."""
+        """Return whether a backup is due.
+
+        In daily mode a backup is due until one starts on the current local day;
+        otherwise it is due once the interval has elapsed since the last start.
+        A failed or stopped backup clears the last start, so it is due again.
+        """
         if self._last_started is None:
             return True
+        if self._daily:
+            return local_date(self._last_started) != local_date(self._clock())
         return self._clock() - self._last_started >= self._interval_seconds
 
     def _backup_start_is_confirmed(self) -> bool:

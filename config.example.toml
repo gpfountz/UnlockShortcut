@@ -10,8 +10,11 @@ shortcut_names = ["WANUsage"]
 unlock_notification = "com.apple.screenIsUnlocked"
 
 # Optional: start Time Machine backups only while the screen is unlocked.
-# 0 leaves backups to macOS. See TIME_MACHINE.md before enabling, including
-# turning off the macOS schedule with `sudo tmutil disable`.
+# See TIME_MACHINE.md before enabling, including turning off the macOS schedule
+# with `sudo tmutil disable`. Set time_machine_daily = true for one backup at the
+# first unlock of each day, or backup_interval_minutes for a fixed interval.
+# With both off, backups are left to macOS.
+time_machine_daily = false
 backup_interval_minutes = 0
 
 # Stop a running Time Machine backup when the screen locks or the lid closes.

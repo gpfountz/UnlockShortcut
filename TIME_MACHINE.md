@@ -16,15 +16,18 @@ some encrypted files can't be read while the Mac is locked.
 
 ## How it works
 
+- Backups are due either once per day (`time_machine_daily = true`) or every
+  `backup_interval_minutes`. In daily mode, the first unlock of each local
+  calendar day starts the backup, like the daily Shortcuts, and no other backup
+  starts that day unless one fails or is stopped.
 - Every five minutes, and at each unlock, UnlockShortcut runs
-  `/usr/bin/tmutil startbackup --auto` if the screen is unlocked and
-  `backup_interval_minutes` have passed since it last started a backup. The
-  interval begins only once `tmutil status` shows the backup running; otherwise
-  UnlockShortcut tries again at the next check.
+  `/usr/bin/tmutil startbackup --auto` if the screen is unlocked and a backup is
+  due. A backup counts as started only once `tmutil status` shows it running;
+  otherwise UnlockShortcut tries again at the next check.
 - When a backup ends, the next check reads its result from the macOS log. If it
   failed, UnlockShortcut starts another right away instead of waiting for the
-  interval. While the backup disk can't be reached, that means a new attempt every
-  five minutes. A backup you cancel yourself still waits for the interval.
+  interval or the next day. While the backup disk can't be reached, that means a new attempt every
+  five minutes. A backup you cancel yourself still waits for the interval or the next day.
 - If another backup, such as one from **Back Up Now**, is already running when one
   is due, UnlockShortcut counts it instead of starting a second.
 - Nothing is started while the screen is locked, including during dark wakes.
@@ -35,7 +38,9 @@ some encrypted files can't be read while the Mac is locked.
   backup and disconnecting its disk can take over a minute, so after a lock and
   unlock within two minutes the restart waits for the next five-minute check.
 - The daemon assumes the screen is unlocked when it starts, which is the case at
-  login and during deployment.
+  login and during deployment. It keeps its schedule in memory, so after a
+  restart or deployment the first check starts a backup even if one already ran
+  that day.
 
 The schedule depends on the screen locking when the lid closes or the display
 sleeps. Check **System Settings > Lock Screen > Require password after screen
@@ -53,9 +58,12 @@ saver begins or display is turned off**.
 2. Add these lines to `~/.config/UnlockShortcut/config.toml`:
 
    ```toml
-   backup_interval_minutes = 60
+   time_machine_daily = true
    stop_backup_on_lock = true
    ```
+
+   For backups at a fixed interval instead, leave out `time_machine_daily` and set
+   `backup_interval_minutes`, for example `60`.
 
 3. Restart the daemon with `./scripts/restart.sh`.
 
@@ -63,7 +71,8 @@ Activity is logged to `~/.config/UnlockShortcut/unlockshortcut.log`.
 
 ## Turn it off
 
-Set `backup_interval_minutes = 0` (or remove the line), restart the daemon, and
+Set `time_machine_daily = false` and `backup_interval_minutes = 0` (or remove
+both lines), restart the daemon, and
 turn the macOS schedule back on:
 
 ```zsh
@@ -74,6 +83,7 @@ sudo tmutil enable
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `backup_interval_minutes` | `0` | Minutes between backups while unlocked; `0` disables the feature |
+| `time_machine_daily` | `false` | Start one backup per day, at the first unlock; overrides `backup_interval_minutes` |
+| `backup_interval_minutes` | `0` | Minutes between backups while unlocked; `0` with `time_machine_daily = false` disables the feature |
 | `stop_backup_on_lock` | `true` | Stop a running backup when the screen locks |
 | `lock_notification` | `com.apple.screenIsLocked` | Private macOS lock notification, configurable like `unlock_notification` |

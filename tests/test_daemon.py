@@ -109,6 +109,7 @@ def test_backup_scheduling_is_off_by_default(tmp_path: Path) -> None:
 
     assert configuration.backup_interval_minutes == 0
     assert configuration.stop_backup_on_lock is True
+    assert configuration.time_machine_daily is False
     assert configuration.lock_notification == "com.apple.screenIsLocked"
 
 
@@ -139,6 +140,25 @@ def test_loads_backup_settings(tmp_path: Path) -> None:
 def test_rejects_invalid_backup_settings(tmp_path: Path, setting: str) -> None:
     config_path: Path = tmp_path / "config.toml"
     config_path.write_text('shortcut_names = ["WANUsage"]\n' + setting, encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        load_configuration(config_path)
+
+
+def test_loads_daily_backup_setting(tmp_path: Path) -> None:
+    config_path: Path = tmp_path / "config.toml"
+    config_path.write_text(
+        'shortcut_names = ["WANUsage"]\ntime_machine_daily = true\n', encoding="utf-8"
+    )
+
+    assert load_configuration(config_path).time_machine_daily is True
+
+
+def test_rejects_invalid_daily_backup_setting(tmp_path: Path) -> None:
+    config_path: Path = tmp_path / "config.toml"
+    config_path.write_text(
+        'shortcut_names = ["WANUsage"]\ntime_machine_daily = "yes"\n', encoding="utf-8"
+    )
 
     with pytest.raises(ValueError):
         load_configuration(config_path)
