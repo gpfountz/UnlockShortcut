@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import subprocess
+from datetime import datetime
 from typing import Any
 
 from unlockshortcut.backup import (
@@ -337,4 +338,71 @@ def test_restart_waits_while_stopped_backup_disconnects() -> None:
 
     clock.now += 5 * 60
     scheduler.start_backup_if_due()
+    assert tmutil.start_count == 2
+
+
+def _local_time(day: int, hour: int, minute: int = 0) -> float:
+    """Return a Unix time for a local date and time in December 2026."""
+    return datetime(2026, 12, day, hour, minute).timestamp()
+
+
+def _daily_scheduler(tmutil: FakeTmutil, clock: FakeClock) -> BackupScheduler:
+    return BackupScheduler(0, True, execute=tmutil, clock=clock, sleep=lambda _: None, daily=True)
+
+
+def test_daily_backup_starts_once_per_day() -> None:
+    tmutil: FakeTmutil = FakeTmutil()
+    clock: FakeClock = FakeClock()
+    clock.now = _local_time(26, 9)
+    scheduler: BackupScheduler = _daily_scheduler(tmutil, clock)
+
+    scheduler.handle_unlock()
+    tmutil.running = False
+    clock.now = _local_time(26, 23, 55)
+    scheduler.handle_unlock()
+
+    assert tmutil.start_count == 1
+
+
+def test_daily_backup_is_due_on_next_day_even_within_24_hours() -> None:
+    tmutil: FakeTmutil = FakeTmutil()
+    clock: FakeClock = FakeClock()
+    clock.now = _local_time(26, 22)
+    scheduler: BackupScheduler = _daily_scheduler(tmutil, clock)
+
+    scheduler.handle_unlock()
+    tmutil.running = False
+    clock.now = _local_time(27, 7)
+    scheduler.handle_unlock()
+
+    assert tmutil.start_count == 2
+
+
+def test_daily_failed_backup_is_retried_the_same_day() -> None:
+    tmutil: FakeTmutil = FakeTmutil()
+    clock: FakeClock = FakeClock()
+    clock.now = _local_time(26, 9)
+    scheduler: BackupScheduler = _daily_scheduler(tmutil, clock)
+
+    scheduler.handle_unlock()
+    tmutil.running = False
+    tmutil.log_output = REQUESTED_LOG + FAILED_LOG
+    clock.now = _local_time(26, 9, 30)
+    scheduler.start_backup_if_due()
+
+    assert tmutil.start_count == 2
+
+
+def test_daily_backup_stopped_on_lock_restarts_the_same_day() -> None:
+    tmutil: FakeTmutil = FakeTmutil()
+    clock: FakeClock = FakeClock()
+    clock.now = _local_time(26, 9)
+    scheduler: BackupScheduler = _daily_scheduler(tmutil, clock)
+
+    scheduler.handle_unlock()
+    scheduler.handle_lock()
+    tmutil.running = False
+    clock.now = _local_time(26, 12)
+    scheduler.handle_unlock()
+
     assert tmutil.start_count == 2

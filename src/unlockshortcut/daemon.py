@@ -41,7 +41,8 @@ BACKUP_CHECK_SECONDS: Final[float] = 300.0
 class Configuration:
     """Configuration read from config.toml.
 
-    A ``backup_interval_minutes`` of zero leaves Time Machine scheduling to macOS.
+    Time Machine scheduling is left to macOS unless ``time_machine_daily`` is set
+    or ``backup_interval_minutes`` is positive. The daily setting takes precedence.
     """
 
     shortcut_names: tuple[str, ...]
@@ -49,6 +50,7 @@ class Configuration:
     lock_notification: str = DEFAULT_LOCK_NOTIFICATION
     backup_interval_minutes: int = 0
     stop_backup_on_lock: bool = True
+    time_machine_daily: bool = False
 
 
 def _required_text(values: dict[str, object], key: str) -> str:
@@ -108,6 +110,7 @@ def load_configuration(path: Path = CONFIG_PATH) -> Configuration:
         lock_notification=_optional_text(values, "lock_notification", DEFAULT_LOCK_NOTIFICATION),
         backup_interval_minutes=_optional_minutes(values, "backup_interval_minutes"),
         stop_backup_on_lock=_optional_flag(values, "stop_backup_on_lock", True),
+        time_machine_daily=_optional_flag(values, "time_machine_daily", False),
     )
 
 
@@ -245,9 +248,20 @@ class UnlockObserver(NSObject):  # type: ignore[misc]
 
 def _backup_scheduler(configuration: Configuration) -> BackupScheduler | None:
     """Create the Time Machine scheduler when the configuration enables it."""
-    if configuration.backup_interval_minutes == 0:
+    if not configuration.time_machine_daily and configuration.backup_interval_minutes == 0:
         return None
-    return BackupScheduler(configuration.backup_interval_minutes, configuration.stop_backup_on_lock)
+    return BackupScheduler(
+        configuration.backup_interval_minutes,
+        configuration.stop_backup_on_lock,
+        daily=configuration.time_machine_daily,
+    )
+
+
+def _backup_schedule_description(configuration: Configuration) -> str:
+    """Describe when Time Machine backups are due, for the log."""
+    if configuration.time_machine_daily:
+        return "once per day"
+    return f"every {configuration.backup_interval_minutes} minutes"
 
 
 def run_event_loop(runner: DailyRunner, configuration: Configuration) -> None:
@@ -275,8 +289,8 @@ def run_event_loop(runner: DailyRunner, configuration: Configuration) -> None:
             BACKUP_CHECK_SECONDS, observer, "backupTimerFired:", None, True
         )
         logging.info(
-            "Time Machine backups every %s minutes while unlocked; listening for %s",
-            configuration.backup_interval_minutes,
+            "Time Machine backups %s while unlocked; listening for %s",
+            _backup_schedule_description(configuration),
             configuration.lock_notification,
         )
     AppHelper.runConsoleEventLoop()
