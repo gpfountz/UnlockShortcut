@@ -92,7 +92,7 @@ existing deployment environment or installed LaunchAgent plist. On each run it:
    and the existing configuration (or the example defaults) again. Any failure
    here stops before `sudo`, daemon unloading, or installed-file changes.
 3. Creates private `~/.config/UnlockShortcut/config.toml` defaults only when missing.
-   Existing configuration, daily progress in `state.json`, and logs are preserved.
+   Existing configuration, daily progress and the backup schedule in `state.json`, and logs are preserved.
 4. Unloads a running job, backs up the old application environment by renaming it,
    and creates `/usr/local/UnlockStorage/.venv` using the same Python as preflight.
    A Homebrew Python is referenced through its stable `opt` path, so patch upgrades

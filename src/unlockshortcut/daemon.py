@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import subprocess
 import sys
@@ -26,6 +25,7 @@ from Foundation import (
 from PyObjCTools import AppHelper
 
 from .backup import BackupScheduler
+from .state import StateStore
 
 CONFIG_DIRECTORY: Final[Path] = Path.home() / ".config" / "UnlockShortcut"
 CONFIG_PATH: Final[Path] = CONFIG_DIRECTORY / "config.toml"
@@ -124,26 +124,12 @@ class DailyRunner:
         execute: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     ) -> None:
         self._configuration: Configuration = configuration
-        self._state_path: Path = state_path
+        self._store: StateStore = StateStore(state_path)
         self._execute: Callable[..., subprocess.CompletedProcess[str]] = execute
-
-    def _read_state(self) -> dict[str, object]:
-        """Read saved progress, returning an empty state when recovery is needed."""
-        try:
-            state_value: object = json.loads(self._state_path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return {}
-        except (OSError, json.JSONDecodeError):
-            logging.exception("Unable to read state file; retrying the Shortcuts")
-            return {}
-        if not isinstance(state_value, dict):
-            logging.error("State file is not an object; retrying the Shortcuts")
-            return {}
-        return {key: value for key, value in state_value.items() if isinstance(key, str)}
 
     def _completed_names(self, today: str) -> list[str]:
         """Return Shortcut names already completed today."""
-        state: dict[str, object] = self._read_state()
+        state: dict[str, object] = self._store.read()
         if state.get("completed_date") == today:
             return list(self._configuration.shortcut_names)
         if state.get("run_date") != today:
@@ -154,17 +140,15 @@ class DailyRunner:
         return [name for name in completed_value if isinstance(name, str)]
 
     def _record_progress(self, today: str, completed_names: list[str]) -> None:
-        """Atomically save the successful Shortcut names for today."""
-        self._state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        temporary_path: Path = self._state_path.with_suffix(".tmp")
-        state: dict[str, object] = {
-            "run_date": today,
-            "completed_shortcuts": completed_names,
-        }
-        if len(completed_names) == len(self._configuration.shortcut_names):
-            state["completed_date"] = today
-        temporary_path.write_text(json.dumps(state) + "\n", encoding="utf-8")
-        temporary_path.replace(self._state_path)
+        """Save the successful Shortcut names for today."""
+        all_completed: bool = len(completed_names) == len(self._configuration.shortcut_names)
+        self._store.update(
+            {
+                "run_date": today,
+                "completed_shortcuts": completed_names,
+                "completed_date": today if all_completed else None,
+            }
+        )
 
     def _run_shortcut(self, shortcut_name: str) -> bool:
         """Run one Shortcut and report whether it completed successfully."""
@@ -246,7 +230,9 @@ class UnlockObserver(NSObject):  # type: ignore[misc]
             self._backup_scheduler.start_backup_if_due()
 
 
-def _backup_scheduler(configuration: Configuration) -> BackupScheduler | None:
+def _backup_scheduler(
+    configuration: Configuration, state_path: Path = STATE_PATH
+) -> BackupScheduler | None:
     """Create the Time Machine scheduler when the configuration enables it."""
     if not configuration.time_machine_daily and configuration.backup_interval_minutes == 0:
         return None
@@ -254,6 +240,7 @@ def _backup_scheduler(configuration: Configuration) -> BackupScheduler | None:
         configuration.backup_interval_minutes,
         configuration.stop_backup_on_lock,
         daily=configuration.time_machine_daily,
+        store=StateStore(state_path),
     )
 
 

@@ -38,9 +38,12 @@ some encrypted files can't be read while the Mac is locked.
   backup and disconnecting its disk can take over a minute, so after a lock and
   unlock within two minutes the restart waits for the next five-minute check.
 - The daemon assumes the screen is unlocked when it starts, which is the case at
-  login and during deployment. It keeps its schedule in memory, so after a
-  restart or deployment the first check starts a backup even if one already ran
-  that day.
+  login and during deployment.
+- The daily or interval schedule is saved under `time_machine` in
+  `~/.config/UnlockShortcut/state.json`, beside the daily Shortcut progress, so a
+  restart or deployment does not start an extra backup. If a backup was running
+  when the daemon stopped, it counts only if the macOS log shows that it succeeded;
+  otherwise another one starts.
 
 The schedule depends on the screen locking when the lid closes or the display
 sleeps. Check **System Settings > Lock Screen > Require password after screen

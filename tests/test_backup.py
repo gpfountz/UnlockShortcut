@@ -3,9 +3,13 @@
 # See LICENSE for license terms and the warranty disclaimer.
 from __future__ import annotations
 
+import json
 import subprocess
 from datetime import datetime
+from pathlib import Path
 from typing import Any
+
+import pytest
 
 from unlockshortcut.backup import (
     START_BACKUP_COMMAND,
@@ -16,6 +20,7 @@ from unlockshortcut.backup import (
     latest_outcome,
     outcome_command,
 )
+from unlockshortcut.state import StateStore
 
 RUNNING_STATUS: str = "Backup session status:\n{\n    Running = 1;\n}\n"
 IDLE_STATUS: str = "Backup session status:\n{\n    Running = 0;\n}\n"
@@ -406,3 +411,119 @@ def test_daily_backup_stopped_on_lock_restarts_the_same_day() -> None:
     scheduler.handle_unlock()
 
     assert tmutil.start_count == 2
+
+
+def _saved_scheduler(
+    tmutil: FakeTmutil, clock: FakeClock, state_path: Path, daily: bool
+) -> BackupScheduler:
+    """Create a scheduler as the daemon does at each start, using a state file."""
+    return BackupScheduler(
+        0 if daily else 60,
+        True,
+        execute=tmutil,
+        clock=clock,
+        sleep=lambda _: None,
+        daily=daily,
+        store=StateStore(state_path),
+    )
+
+
+@pytest.mark.parametrize(("daily", "due_after"), [(True, 24 * 60 * 60), (False, 60 * 60)])
+def test_restart_keeps_schedule(tmp_path: Path, daily: bool, due_after: int) -> None:
+    tmutil: FakeTmutil = FakeTmutil()
+    clock: FakeClock = FakeClock()
+    clock.now = _local_time(day=28, hour=9)
+    state_path: Path = tmp_path / "state.json"
+
+    _saved_scheduler(tmutil, clock, state_path, daily).start_backup_if_due()
+    tmutil.running = False
+    clock.now += 30 * 60
+    _saved_scheduler(tmutil, clock, state_path, daily).start_backup_if_due()
+    clock.now += 5 * 60
+    _saved_scheduler(tmutil, clock, state_path, daily).start_backup_if_due()
+    assert tmutil.start_count == 1
+
+    clock.now = _local_time(day=28, hour=9) + due_after
+    _saved_scheduler(tmutil, clock, state_path, daily).start_backup_if_due()
+    assert tmutil.start_count == 2
+
+
+@pytest.mark.parametrize("log_output", [FAILED_LOG, CANCELLED_LOG, REQUESTED_LOG, ""])
+def test_restart_retries_interrupted_backup_once(tmp_path: Path, log_output: str) -> None:
+    tmutil: FakeTmutil = FakeTmutil()
+    clock: FakeClock = FakeClock()
+    clock.now = _local_time(day=28, hour=9)
+    state_path: Path = tmp_path / "state.json"
+
+    _saved_scheduler(tmutil, clock, state_path, daily=True).start_backup_if_due()
+    tmutil.running = False
+    tmutil.log_output = log_output
+    clock.now += 5 * 60
+    restarted: BackupScheduler = _saved_scheduler(tmutil, clock, state_path, daily=True)
+    restarted.start_backup_if_due()
+    assert tmutil.start_count == 2
+
+    tmutil.running = False
+    tmutil.log_output = ""
+    clock.now += 5 * 60
+    restarted.start_backup_if_due()
+    assert tmutil.start_count == 2
+
+
+def test_restart_waits_for_backup_still_running(tmp_path: Path) -> None:
+    tmutil: FakeTmutil = FakeTmutil()
+    clock: FakeClock = FakeClock()
+    clock.now = _local_time(day=28, hour=9)
+    state_path: Path = tmp_path / "state.json"
+
+    _saved_scheduler(tmutil, clock, state_path, daily=True).start_backup_if_due()
+    restarted: BackupScheduler = _saved_scheduler(tmutil, clock, state_path, daily=True)
+    restarted.start_backup_if_due()
+    tmutil.running = False
+    clock.now += 5 * 60
+    restarted.start_backup_if_due()
+
+    assert tmutil.start_count == 1
+
+
+def test_backup_stopped_on_lock_is_due_after_restart(tmp_path: Path) -> None:
+    tmutil: FakeTmutil = FakeTmutil()
+    clock: FakeClock = FakeClock()
+    clock.now = _local_time(day=28, hour=9)
+    state_path: Path = tmp_path / "state.json"
+    scheduler: BackupScheduler = _saved_scheduler(tmutil, clock, state_path, daily=True)
+
+    scheduler.start_backup_if_due()
+    scheduler.handle_lock()
+    tmutil.running = False
+    assert "time_machine" not in json.loads(state_path.read_text())
+
+    _saved_scheduler(tmutil, clock, state_path, daily=True).handle_unlock()
+    assert tmutil.start_count == 2
+
+
+@pytest.mark.parametrize(
+    "saved", ["not an object", {"last_started": 5}, {"last_started": "2099-01-01T00:00:00-05:00"}]
+)
+def test_unusable_saved_schedule_leaves_backup_due(tmp_path: Path, saved: object) -> None:
+    tmutil: FakeTmutil = FakeTmutil()
+    state_path: Path = tmp_path / "state.json"
+    state_path.write_text(json.dumps({"time_machine": saved}))
+
+    _saved_scheduler(tmutil, FakeClock(), state_path, daily=False).start_backup_if_due()
+
+    assert tmutil.start_count == 1
+
+
+def test_backup_continues_when_schedule_cannot_be_saved(tmp_path: Path) -> None:
+    tmutil: FakeTmutil = FakeTmutil()
+    blocked_directory: Path = tmp_path / "file"
+    blocked_directory.write_text("")
+    scheduler: BackupScheduler = _saved_scheduler(
+        tmutil, FakeClock(), blocked_directory / "state.json", daily=True
+    )
+
+    scheduler.start_backup_if_due()
+    scheduler.start_backup_if_due()
+
+    assert tmutil.start_count == 1

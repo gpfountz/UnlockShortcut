@@ -73,6 +73,27 @@ def test_resumes_after_failed_shortcut_without_repeating_success(tmp_path: Path)
     assert json.loads(state_path.read_text())["completed_date"] == date.today().isoformat()
 
 
+def test_shortcut_progress_and_backup_schedule_share_state_file(tmp_path: Path) -> None:
+    state_path: Path = tmp_path / "state.json"
+    schedule: dict[str, str] = {"last_started": "2026-12-28T09:28:05-05:00"}
+    state_path.write_text(
+        json.dumps({"completed_date": "2026-12-27", "time_machine": schedule}) + "\n"
+    )
+
+    def execute(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return_code: int = 1 if command[-1] == "Archive Notes" else 0
+        return subprocess.CompletedProcess(command, return_code, stdout="", stderr="failed")
+
+    configuration: Configuration = Configuration(("WANUsage", "Archive Notes"), "event")
+    DailyRunner(configuration, state_path, execute).handle_unlock()
+
+    assert json.loads(state_path.read_text()) == {
+        "completed_shortcuts": ["WANUsage"],
+        "run_date": date.today().isoformat(),
+        "time_machine": schedule,
+    }
+
+
 def test_loads_shortcut_name_list(tmp_path: Path) -> None:
     config_path: Path = tmp_path / "config.toml"
     config_path.write_text('shortcut_names = ["WANUsage", "Archive Notes"]\n', encoding="utf-8")
