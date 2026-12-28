@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 import plistlib
 import shutil
 import subprocess
@@ -299,6 +300,83 @@ def test_shell_launcher_help_from_another_directory(tmp_path: Path) -> None:
     )
     assert result.returncode == 0, result.stderr
     assert "current GUI login session" in result.stdout
+    assert "git pull" not in result.stdout
+
+
+def git(directory: Path, *arguments: str) -> None:
+    """Run Git in a test repository with a fixed identity and no signing or hooks."""
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgSign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            *arguments,
+        ],
+        cwd=directory,
+        capture_output=True,
+        check=True,
+    )
+
+
+@pytest.fixture
+def checkouts(tmp_path: Path) -> tuple[Path, Path]:
+    """Return an upstream repository and its clone, with a helper that reports its revision."""
+    upstream: Path = tmp_path / "upstream"
+    scripts: Path = upstream / "scripts"
+    scripts.mkdir(parents=True)
+    shutil.copy(deploy.PROJECT / "scripts/deploy.sh", scripts)
+    (scripts / "deploy.py").write_text('print("deployed old")\n')
+    git(upstream, "init", "--initial-branch=main")
+    git(upstream, "add", ".")
+    git(upstream, "commit", "-m", "old")
+    clone: Path = tmp_path / "clone with spaces"
+    git(tmp_path, "clone", str(upstream), str(clone))
+    return upstream, clone
+
+
+def launch(clone: Path, uid: int) -> subprocess.CompletedProcess[str]:
+    """Run a clone's shell launcher from another directory as a simulated user ID."""
+    tools: Path = clone.parent / "tools"
+    tools.mkdir()
+    (tools / "id").write_text(f"#!/bin/sh\necho {uid}\n")
+    (tools / "id").chmod(0o755)
+    return subprocess.run(
+        [str(clone / "scripts/deploy.sh")],
+        cwd=clone.parent,
+        env={**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize(("uid", "revision"), [(501, "new"), (0, "old")])
+def test_shell_launcher_pulls_before_deploying(
+    checkouts: tuple[Path, Path], uid: int, revision: str
+) -> None:
+    """A normal user deploys newly pulled code; root reaches the helper without pulling."""
+    upstream, clone = checkouts
+    (upstream / "scripts/deploy.py").write_text('print("deployed new")\n')
+    git(upstream, "commit", "-am", "new")
+    result: subprocess.CompletedProcess[str] = launch(clone, uid)
+    assert result.returncode == 0, result.stderr
+    assert f"deployed {revision}" in result.stdout
+
+
+def test_shell_launcher_stops_when_pull_fails(checkouts: tuple[Path, Path]) -> None:
+    """An unreachable upstream stops the launcher before it starts the deployment helper."""
+    upstream, clone = checkouts
+    shutil.rmtree(upstream)
+    result: subprocess.CompletedProcess[str] = launch(clone, 501)
+    assert result.returncode == 1
+    assert "nothing was deployed" in result.stderr
+    assert "deployed old" not in result.stdout
 
 
 def test_dependency_preflight_precedes_build_and_installation(

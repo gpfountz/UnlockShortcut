@@ -64,13 +64,17 @@ user (without `sudo`):
 
 ```zsh
 cd /Users/greg/claude/unlock-shortcut
-git pull
 ./scripts/deploy.sh
 ```
 
+The script first runs `git pull --ff-only` on the checkout's current branch, so it
+deploys the latest pushed code. It does not switch branches. If the pull fails, for
+example when offline, on a branch with no upstream, or when local commits have
+diverged, the script stops before deploying anything.
+
 The script can also be called by its absolute path from another directory.
 It uses the checkout's `.venv/bin/python` when available, otherwise `python3`;
-Python 3.11 or newer, pip, internet access for downloading dependencies,
+Git, Python 3.11 or newer, pip, internet access for the pull and dependencies,
 and permission to use `sudo` are required. Use `./scripts/deploy.sh --help` for help.
 
 The script automatically detects a new installation or an update from the
